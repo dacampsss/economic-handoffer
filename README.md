@@ -71,13 +71,15 @@ instead of failing the host.
 | `noReasoningOnReading` | `boolean` | `false` | When true, the post-compaction reading turn runs with the lowest reasoning level the model exposes (see below). Restored automatically afterwards. Default is off because rereading a handoff is a correctness-sensitive step and not every provider accepts a per-request reasoning override. |
 | `limit1` | `number` | `150000` | Soft limit in cumulative `tokens.input + tokens.output` (cache reads/writes and reasoning tokens are reported separately and excluded). Arming the watchdog starts periodic rechecks. |
 | `limit2` | `number` | `200000` | Hard limit in the same cumulative metric. Crossing it starts the handoff pipeline. Must be `>= limit1` (otherwise `limit1` is clamped). |
-| `globalEnable` | `boolean` | `false` | When true, every project is eligible except `projectExclusions`. Applies only to sessions created from the moment the plugin starts with this value onward; it is never retroactive to sessions that already existed. |
+| `globalEnable` | `boolean` | `false` | When true, every project is eligible except `projectExclusions`. New sessions are enrolled from their creation event after the plugin starts with this value; sessions that already existed are attached lazily on their next usage update, without acting on the usage that triggered the attach. |
 | `projectExclusions` | `string[]` | `[]` | Projects never processed. Only effective when `globalEnable` is true. Entries may be a project id, a full directory path or a directory basename; matching is case-insensitive on Windows. |
 | `projects` | `string[]` | `[]` | Projects processed when `globalEnable` is false. Same matching rules as `projectExclusions`. Ignored when `globalEnable` is true. |
 | `incrementalHandoffs` | `boolean` | `true` | `true`: one handoff file per session, updated in place (newest state first). `false`: a new file per cycle (`...-r1.md`, `...-r2.md`, ...), never overwriting an existing round. |
 
-The active configuration is decided per session when that session is created. Changing
-options later never reprocesses sessions that were already excluded or enrolled.
+Gating is evaluated when a session is first seen: at creation for new sessions, and on the
+first usage update for sessions that already existed. Changing options later does not
+replay actions for sessions already enrolled or ignored; a plugin reload re-evaluates
+sessions that have not been attached yet.
 
 ## How it works
 
@@ -103,6 +105,11 @@ reading  (lowest reasoning if noReasoningOnReading)
 idle  (next thresholds = usage at completion + limit1 / + limit2)
 ```
 
+A session that already existed when the plugin was enabled (or restarted) enters through the
+`session.usage.updated` path instead: the first observed update only sets the baseline
+(`floor = max(0, usage - limit2 + 1)`), so the attach itself never prompts; the next growth
+is classified normally.
+
 - **Writing:** a queued prompt tagged with metadata
   `{ economicHandoff: { plugin: "economic-handoff", kind: "write", sessionID, cycle, handoffPath } }`
   asks the model to create or update the handoff file at the exact path. The plugin then
@@ -124,17 +131,31 @@ idle  (next thresholds = usage at completion + limit1 / + limit2)
 Usage is `tokens.input + tokens.output` from `session.usage.updated` /
 `session.get`, clamped to non-negative finite numbers. The cycle floor is the usage at
 the completion of the previous cycle (or at an aborted cycle). Thresholds are
-`floor + limit1` and `floor + limit2`. Within a cycle, duplicate usage events and
-concurrent prompts cannot start a second pipeline.
+`floor + limit1` and `floor + limit2`. For a lazily attached session the floor is placed
+just above the usage observed at attach, so the attach event itself is never acted on.
+Within a cycle, duplicate usage events and concurrent prompts cannot start a second
+pipeline.
 
-### Gating and non-retroactive enrollment
+### Gating and lazy attach
 
 - `globalEnable: false` -> only sessions whose project matches `projects` are eligible;
   `projectExclusions` is ignored.
 - `globalEnable: true` -> all projects except `projectExclusions`.
-- Only sessions created after activation are considered. In global mode the enabling
-  timestamp is persisted in plugin storage under `economic-handoff.global-enable-state`
-  and reused across restarts. In projects mode the activation time is the plugin start.
+- **New sessions** created after activation are enrolled immediately from their
+  `session.created` event. In global mode the enabling timestamp is persisted in plugin
+  storage under `economic-handoff.global-enable-state` and reused across restarts; the
+  timestamp gates creation events (a replayed creation event for an older session is not
+  enrolled). In projects mode the activation time is the plugin start.
+- **Existing sessions** (created before activation, or before a plugin restart) are
+  attached lazily on their next `session.usage.updated`. The plugin reads the session,
+  checks ownership/project gating and skips child/subagent sessions. Attaching records the
+  observed usage as the cycle baseline and **never acts on the event that triggered the
+  attach**: the cycle floor is placed just above the observed usage, so only later growth
+  can arm the watchdog or start a handoff. This avoids a prompt storm when enabling the
+  plugin, and it still preserves the cumulative ceiling: a session already above the hard
+  limit is handed off as soon as it grows after the attach, instead of waiting for another
+  full budget.
+- A session that is never used again is never attached and never prompted.
 - Child/subagent sessions (any session with a `parentID`) are skipped, as are sessions
   owned by another project directory.
 - Only the plugin instance that owns the session's project acts on it.
@@ -184,7 +205,14 @@ The override is scoped to the post-compaction reading turn only:
 - Each cycle uses one handoff path and one write prompt; duplicate triggers are ignored.
 - In-flight per-session pipeline state is not persisted across a plugin restart; only
   the global-enable timestamp is persisted. A restart therefore does not resume a
-  half-finished cycle (documented limitation).
+  half-finished cycle, but sessions that existed before the restart are re-attached lazily
+  on their next usage update with the observed usage as baseline.
+- A lazily attached session is evaluated from the first usage update after the attach.
+  The attach event only establishes the baseline; if the session is already over the hard
+  limit, the next growth triggers the handoff. This one-update grace is intentional to
+  avoid prompting every older session at once when the plugin is enabled.
+- A session that is already ignored (excluded project, child session or deleted) is not
+  reconsidered until the plugin reloads with new options.
 
 ## Testing
 
@@ -197,8 +225,8 @@ The override is scoped to the post-compaction reading turn only:
 The suite covers:
 
 - option defaults, normalization and inert configuration;
-- the project gating matrix, non-retroactive enrollment, exclusions and the persisted
-  global enable window;
+- the project gating matrix, creation windows, lazy attach of existing sessions,
+  exclusions and the persisted global enable window;
 - usage totals, watchdog arming/firing/cancelling and cycle-relative thresholds;
 - pipeline order, idempotency, retries, failure/interruption handling and incremental vs
   non-incremental paths;
@@ -223,7 +251,10 @@ The integration test creates and removes a real handoff file under
 - Handoff quality depends on the model following the write instruction; the plugin
   verifies file existence and freshness, not content completeness.
 - There is no manual command to start a handoff; the pipeline is automatic. If the
-  plugin restarts mid-cycle, the cycle is not resumed.
+  plugin restarts mid-cycle, the cycle is not resumed; the session is re-attached lazily
+  on its next usage update.
+- A session that never emits another usage update after activation is never attached and
+  is not handed off.
 - Child/subagent sessions are intentionally skipped.
 - Only one handoff file is writable per session (incremental mode); concurrent external
   writers are not coordinated.

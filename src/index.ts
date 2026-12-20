@@ -7,17 +7,20 @@
  *   reading turn (optional): lowest reasoning via per-request model resolve
  *
  * The plugin is completely inert when `globalEnable` is false and `projects`
- * is empty (the defaults); when configured it only enrolls sessions created
- * after activation, so existing sessions are never retroactively touched.
+ * is empty (the defaults). New sessions are enrolled from their creation event;
+ * sessions that already existed are attached lazily on their next usage update,
+ * without acting on the history that triggered the attach.
  */
 import { existsSync, statSync } from "node:fs"
 import { Plugin } from "@opencode/plugin"
 import {
   GLOBAL_ENABLE_STORAGE_KEY,
   normalizeLocationPath,
+  ownsSession,
   projectNameFromLocation,
   SessionRegistry,
   resolveGlobalEnableState,
+  shouldAttachExistingSession,
   shouldEnrollNewSession,
   type ProjectRef,
 } from "./gating.ts"
@@ -50,6 +53,15 @@ const EVENT_TYPES = [
 interface RuntimeEntry {
   pipeline: SessionPipeline
   awaitingContextFallback: boolean
+}
+
+interface SessionInfoLike {
+  id?: string
+  parentID?: string
+  projectID?: string
+  title?: string
+  tokens?: Parameters<typeof totalUsage>[0]
+  location?: { directory?: string }
 }
 
 function log(level: "info" | "warn" | "error", message: string): void {
@@ -127,6 +139,9 @@ export default Plugin.define({
 
     const registry = new SessionRegistry()
     const runtimes = new Map<string, RuntimeEntry>()
+    const ignoredSessions = new Set<string>()
+    const pendingAttach = new Map<string, number>()
+    let disposed = false
 
     const instanceProject = (): ProjectRef => ({
       id: ctx.location?.project?.id,
@@ -180,6 +195,52 @@ export default Plugin.define({
       return { pipeline, awaitingContextFallback: false }
     }
 
+    /**
+     * Attach a session that was not enrolled from a creation event. This is the
+     * path for sessions that already existed when the plugin was enabled (or
+     * when it restarted). It never acts on the event that triggered the attach:
+     * the pipeline records that usage as its baseline, and only later growth can
+     * arm the watchdog or start a handoff.
+     */
+    const attachExistingSession = async (sessionID: string, usageHint: number | undefined): Promise<void> => {
+      if (disposed || runtimes.has(sessionID) || ignoredSessions.has(sessionID)) return
+      if (pendingAttach.has(sessionID)) {
+        if (usageHint !== undefined) {
+          pendingAttach.set(sessionID, Math.max(pendingAttach.get(sessionID) ?? 0, usageHint))
+        }
+        return
+      }
+      pendingAttach.set(sessionID, usageHint ?? 0)
+      try {
+        const info = (await ctx.session.get({ sessionID } as never)) as SessionInfoLike | undefined
+        if (!info) return
+        const project: ProjectRef = {
+          id: info.projectID,
+          directory: info.location?.directory,
+          canonical: info.location?.directory,
+        }
+        const owned = ownsSession(ctx.location, {
+          projectID: info.projectID,
+          locationDirectory: info.location?.directory,
+        })
+        if (!owned || !shouldAttachExistingSession({ options, project, parentID: info.parentID })) {
+          ignoredSessions.add(sessionID)
+          return
+        }
+        if (disposed || ignoredSessions.has(sessionID) || runtimes.has(sessionID)) return
+        const entry = createRuntime(sessionID, info.title)
+        const observed = Math.max(pendingAttach.get(sessionID) ?? 0, totalUsage(info.tokens))
+        entry.pipeline.attachExistingSession(observed)
+        runtimes.set(sessionID, entry)
+        registry.observeCreated(sessionID, project)
+        log("info", `[${sessionID}] attached existing session at ${observed} tokens`)
+      } catch (error) {
+        log("warn", `could not attach existing session ${sessionID}: ${String(error)}`)
+      } finally {
+        pendingAttach.delete(sessionID)
+      }
+    }
+
     // --- Event subscription -------------------------------------------------
     const abort = new AbortController()
     const handleEvent = (event: {
@@ -192,6 +253,7 @@ export default Plugin.define({
       if (type === "session.created") {
         const sessionID = String(data.sessionID ?? data.id ?? "")
         if (!sessionID) return
+        if (runtimes.has(sessionID) || ignoredSessions.has(sessionID)) return
         const project = instanceProject()
         const sessionDirectory = data.location?.directory ?? ctx.location?.directory
         // Only the plugin instance loaded for this project acts on the session,
@@ -221,15 +283,24 @@ export default Plugin.define({
 
       const sessionID = String(data.sessionID ?? data.item?.sessionID ?? "")
       if (!sessionID) return
+      if (type === "session.deleted") {
+        const removed = runtimes.get(sessionID)
+        if (removed) removed.pipeline.handleDeleted()
+        runtimes.delete(sessionID)
+        registry.forget(sessionID)
+        ignoredSessions.add(sessionID)
+        pendingAttach.delete(sessionID)
+        return
+      }
       const entry = runtimes.get(sessionID)
-      if (!entry) return
+      if (!entry) {
+        // Sessions that existed before activation (or before a plugin restart)
+        // are attached lazily on their next usage update, without acting on it.
+        if (type === "session.usage.updated") void attachExistingSession(sessionID, totalUsage(data.tokens))
+        return
+      }
 
       switch (type) {
-        case "session.deleted":
-          entry.pipeline.handleDeleted()
-          runtimes.delete(sessionID)
-          registry.forget(sessionID)
-          break
         case "session.usage.updated":
           entry.pipeline.handleUsage(totalUsage(data.tokens))
           break
@@ -341,7 +412,10 @@ export default Plugin.define({
     })
 
     return async () => {
+      disposed = true
       abort.abort()
+      pendingAttach.clear()
+      ignoredSessions.clear()
       for (const registration of registrations) {
         try {
           await registration.dispose()

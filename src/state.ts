@@ -189,6 +189,26 @@ export class SessionPipeline {
     this.watchdog.update(usage)
   }
 
+  /**
+   * Attach to a session that existed before activation (or was missed by a
+   * plugin restart). The observed usage becomes the cycle baseline, shifted by
+   * one token so the attach event itself can never trigger a handoff. Any later
+   * growth is evaluated against the normal limits, which keeps the cumulative
+   * ceiling intact without replaying history or flooding old sessions with
+   * prompts at enable time.
+   */
+  attachExistingSession(usage: number): void {
+    if (this.phase !== "idle" || this.cycle !== 0) return
+    if (!Number.isFinite(usage) || usage < 0) return
+    this.usage = usage
+    const compactAt = Math.max(usage + 1, this.config.options.limit2)
+    this.cycleFloor = Math.max(0, compactAt - this.config.options.limit2)
+    this.log(
+      "info",
+      `lazy-attached at usage ${usage}; no action until usage grows (next warn at ${this.cycleFloor + this.config.options.limit1}, compact at ${this.cycleFloor + this.config.options.limit2})`,
+    )
+  }
+
   private refreshUsageForWatchdog(): void {
     if (this.phase !== "idle") return
     let pending: Promise<number>

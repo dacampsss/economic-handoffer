@@ -217,6 +217,41 @@ describe("cycle re-arm thresholds", () => {
   })
 })
 
+describe("lazy attach for existing sessions", () => {
+  test("attaches at the observed usage and only reacts to later growth", async () => {
+    const adapter = new FakeAdapter()
+    const pipeline = makePipeline(adapter)
+
+    pipeline.attachExistingSession(230_000)
+    expect(adapter.prompts()).toHaveLength(0)
+    expect(pipeline.snapshot()).toMatchObject({ phase: "idle", usage: 230_000, cycleFloor: 30_001, watchdogArmed: false })
+
+    // The attach event itself and duplicate updates at the same usage never act.
+    pipeline.handleUsage(230_000)
+    expect(adapter.prompts()).toHaveLength(0)
+    expect(pipeline.snapshot().watchdogArmed).toBe(true)
+
+    // Any growth beyond the observed baseline keeps the cumulative ceiling and fires.
+    pipeline.handleUsage(230_001)
+    expect(adapter.prompts("write")).toHaveLength(1)
+    expect(pipeline.snapshot().phase).toBe("writing")
+    expect((adapter.prompts("write")[0]!.metadata as any).economicHandoff.cycle).toBe(1)
+  })
+
+  test("attaching below the hard limit keeps the absolute thresholds", async () => {
+    const adapter = new FakeAdapter()
+    const pipeline = makePipeline(adapter)
+
+    pipeline.attachExistingSession(100_000)
+    expect(pipeline.snapshot()).toMatchObject({ cycleFloor: 0, usage: 100_000, watchdogArmed: false })
+    pipeline.handleUsage(150_000)
+    expect(adapter.prompts()).toHaveLength(0)
+    expect(pipeline.snapshot().watchdogArmed).toBe(true)
+    pipeline.handleUsage(200_000)
+    expect(adapter.prompts("write")).toHaveLength(1)
+  })
+})
+
 describe("incremental vs non-incremental handoff paths", () => {
   test("incremental updates the same existing file in place", async () => {
     const adapter = new FakeAdapter()

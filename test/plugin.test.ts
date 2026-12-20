@@ -53,6 +53,7 @@ interface FakeCtxOptions {
   storageSeed?: Record<string, unknown>
   models?: Record<string, any[]>
   tokens?: Record<string, number>
+  sessions?: Record<string, any>
 }
 
 function createFakeCtx(config: FakeCtxOptions = {}) {
@@ -94,7 +95,17 @@ function createFakeCtx(config: FakeCtxOptions = {}) {
       },
     },
     session: {
-      get: async ({ sessionID }: { sessionID: string }) => ({ tokens: { input: config.tokens?.[sessionID] ?? 0, output: 0 } }),
+      get: async ({ sessionID }: { sessionID: string }) => {
+        const info = config.sessions?.[sessionID] ?? {}
+        return {
+          id: sessionID,
+          projectID: location.project.id,
+          location: { directory: location.directory },
+          title: `session ${sessionID}`,
+          ...info,
+          tokens: info.tokens ?? { input: config.tokens?.[sessionID] ?? 0, output: 0 },
+        }
+      },
       prompt: async (input: any) => {
         sessionPromptCalls.push(input)
         return { id: `msg_${++promptSeq}`, sessionID: input.sessionID, type: "user" }
@@ -200,47 +211,58 @@ describe("plugin inert when disabled", () => {
   })
 })
 
-describe("gating and non-retroactive enrollment", () => {
-  test("projects mode enrolls only new sessions in listed projects and fires pipeline at limit2", async () => {
-    const fake = createFakeCtx({ pluginOptions: { projects: ["demo"], incrementalHandoffs: true } })
+describe("gating, lazy attach and creation windows", () => {
+  test("projects mode enrolls new sessions at creation and lazily attaches existing ones", async () => {
+    const fake = createFakeCtx({
+      pluginOptions: { projects: ["demo"], incrementalHandoffs: true },
+      sessions: { ses_other_proj: { projectID: "proj_other", location: { directory: "C:\\repo\\other" } } },
+    })
     const cleanup = await setup(fake.ctx)
     cleanups.push(cleanup)
     expect(fake.hooks.size).toBeGreaterThan(0)
     expect(fake.stream?.types).toContain("session.created")
     expect(fake.storageData.has(GLOBAL_ENABLE_STORAGE_KEY)).toBe(false)
 
-    // Old session event with a creation timestamp before activation: rejected.
-    fake.stream!.push(createdEvent({ created: Date.now() - 10_000 }))
-    // Non-matching project: rejected.
+    // Old session creation event with a timestamp before activation: rejected.
+    fake.stream!.push(createdEvent({ created: Date.now() - 10_000, data: { sessionID: "ses_existing" } }))
+    // Non-matching project: rejected at creation.
     fake.stream!.push(createdEvent({ data: { sessionID: "ses_other_proj", projectID: "proj_other" }, created: Date.now() + 1000 }))
     await tick()
+    expect(fake.sessionPromptCalls).toHaveLength(0)
+
+    // The old session's first usage attaches it lazily, without acting on that usage.
+    fake.stream!.push(usageEvent(200_000, "ses_existing"))
+    await tick()
+    expect(fake.sessionPromptCalls.filter((call) => call.sessionID === "ses_existing")).toHaveLength(0)
+
+    // Growth beyond the observed baseline triggers the handoff with the normal limits.
+    fake.stream!.push(usageEvent(200_001, "ses_existing"))
+    await tick()
+    const existingCalls = fake.sessionPromptCalls.filter((call) => call.sessionID === "ses_existing")
+    expect(existingCalls).toHaveLength(1)
+    expect(existingCalls[0].text).toContain("handoff-demo-ses_existing.md")
+    expect(existingCalls[0].metadata.economicHandoff).toMatchObject({ kind: "write", sessionID: "ses_existing", cycle: 1 })
+
+    // Non-matching project usage is ignored even on the lazy path.
     fake.stream!.push(usageEvent(200_000, "ses_other_proj"))
     await tick()
-    expect(fake.sessionPromptCalls).toHaveLength(0)
+    expect(fake.sessionPromptCalls.filter((call) => call.sessionID === "ses_other_proj")).toHaveLength(0)
 
-    // New session in matching project: enrolled; limit1 arms, limit2 injects write prompt.
-    fake.stream!.push(createdEvent({ created: Date.now() + 1000 }))
+    // A genuinely new session is enrolled at creation with a fresh budget.
+    fake.stream!.push(createdEvent({ sessionID: "ses_new", created: Date.now() + 1000, data: { sessionID: "ses_new" } }))
     await tick()
-    fake.stream!.push(usageEvent(150_000))
+    fake.stream!.push(usageEvent(150_000, "ses_new"))
     await tick()
-    expect(fake.sessionPromptCalls).toHaveLength(0)
-    fake.stream!.push(usageEvent(200_000))
+    expect(fake.sessionPromptCalls.filter((call) => call.sessionID === "ses_new")).toHaveLength(0)
+    fake.stream!.push(usageEvent(200_000, "ses_new"))
     await tick()
-    expect(fake.sessionPromptCalls).toHaveLength(1)
-    const call = fake.sessionPromptCalls[0]!
-    expect(call.sessionID).toBe(SESSION)
-    expect(call.delivery).toBe("queue")
-    expect(call.metadata.economicHandoff).toMatchObject({ plugin: "economic-handoff", kind: "write", sessionID: SESSION, cycle: 1 })
-    expect(call.text).toContain(`handoff-demo-${SESSION}.md`)
-    expect(call.text).toContain("IN PLACE")
-    expect(call.text).toContain("owner_session_id: ses_test_plugin_001")
-    // Duplicate usage updates while writing are ignored.
-    fake.stream!.push(usageEvent(250_000))
-    await tick()
-    expect(fake.sessionPromptCalls).toHaveLength(1)
+    const newCalls = fake.sessionPromptCalls.filter((call) => call.sessionID === "ses_new")
+    expect(newCalls).toHaveLength(1)
+    expect(newCalls[0].text).toContain("handoff-demo-ses_new.md")
+    expect(newCalls[0].metadata.economicHandoff).toMatchObject({ kind: "write", sessionID: "ses_new", cycle: 1 })
   })
 
-  test("globalEnable exclusions are honored while projects are ignored", async () => {
+  test("globalEnable exclusions are honored for creation and lazy attach", async () => {
     const excluded = createFakeCtx({ pluginOptions: { globalEnable: true, projectExclusions: ["demo"], projects: [] } })
     const cleanup = await setup(excluded.ctx)
     cleanups.push(cleanup)
@@ -260,7 +282,7 @@ describe("gating and non-retroactive enrollment", () => {
     expect(enabled.sessionPromptCalls).toHaveLength(1)
   })
 
-  test("globalEnable uses a persisted enabledSince window and ignores older sessions", async () => {
+  test("persisted enabledSince gates creation events; older sessions attach lazily", async () => {
     const fake = createFakeCtx({
       pluginOptions: { globalEnable: true },
       storageSeed: { [GLOBAL_ENABLE_STORAGE_KEY]: { globalEnable: true, enabledSince: 5_000_000 } },
@@ -272,6 +294,8 @@ describe("gating and non-retroactive enrollment", () => {
 
     fake.stream!.push(createdEvent({ created: 4_000_000 }))
     await tick()
+    // The old creation event is not enrolled, but its first usage attaches it
+    // lazily and must not trigger a prompt on that event.
     fake.stream!.push(usageEvent(200_000))
     await tick()
     expect(fake.sessionPromptCalls).toHaveLength(0)

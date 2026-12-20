@@ -8,6 +8,7 @@ import {
   projectNameFromLocation,
   resolveGlobalEnableState,
   SessionRegistry,
+  shouldAttachExistingSession,
   shouldEnrollNewSession,
 } from "../src/gating.ts"
 
@@ -66,15 +67,35 @@ describe("gating matrix", () => {
   })
 })
 
-describe("non-retroactive session enrollment", () => {
-  test("sessions existing before activation are never enrolled; new sessions are", () => {
+describe("creation enrollment and lazy attach", () => {
+  test("sessions existing before activation are attached lazily; new sessions enroll at creation", () => {
     const options = opts({ projects: ["economic-handoffer"] })
     const registry = new SessionRegistry()
     // Existing session ids were never observed through session.created.
     expect(registry.has("ses_old")).toBe(false)
+    expect(shouldAttachExistingSession({ options, project: winProject })).toBe(true)
     expect(shouldEnrollNewSession(options, winProject, registry, "ses_new")).toBe(true)
     expect(registry.has("ses_new")).toBe(true)
     expect(registry.has("ses_old")).toBe(false)
+  })
+
+  test("lazy attach follows project gating and skips child sessions", () => {
+    expect(shouldAttachExistingSession({ options: opts({ projects: ["economic-handoffer"] }), project: winProject })).toBe(true)
+    expect(shouldAttachExistingSession({ options: opts({ projects: ["other"] }), project: winProject })).toBe(false)
+    expect(
+      shouldAttachExistingSession({
+        options: opts({ globalEnable: true, projectExclusions: ["economic-handoffer"] }),
+        project: winProject,
+      }),
+    ).toBe(false)
+    expect(shouldAttachExistingSession({ options: opts({ globalEnable: true }), project: winProject })).toBe(true)
+    expect(
+      shouldAttachExistingSession({
+        options: opts({ projects: ["economic-handoffer"] }),
+        project: winProject,
+        parentID: "ses_parent",
+      }),
+    ).toBe(false)
   })
 
   test("duplicate created events do not enroll twice", () => {

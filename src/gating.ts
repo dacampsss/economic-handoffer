@@ -1,10 +1,15 @@
 /**
- * Project gating and non-retroactive session eligibility.
+ * Project gating and session eligibility.
  *
  * `globalEnable === false`: only projects listed in `projects` are enabled;
  * `projectExclusions` is ignored.
  * `globalEnable === true`: every project is enabled except those listed in
  * `projectExclusions`.
+ *
+ * Sessions created after activation are enrolled immediately from the creation
+ * event. Sessions that already existed are attached lazily on their next usage
+ * update, without acting on the historical usage (the attach event itself never
+ * starts a handoff).
  */
 import type { EconomicHandoffOptions } from "./options.ts"
 
@@ -83,10 +88,9 @@ export function resolveGlobalEnableState(stored: unknown, options: EconomicHando
 }
 
 /**
- * Non-retroactive rule for globalEnable: only sessions created at or after the
- * moment global enforcement started are eligible. In explicit-project mode
- * (globalEnable false) only sessions created after this plugin instance was
- * activated are eligible (tracked by SessionRegistry + activatedAt).
+ * Creation-time window. It applies only to `session.created` events: sessions
+ * created before activation are not enrolled from their (possibly replayed)
+ * creation event. They are still eligible for lazy attach on later activity.
  */
 export function isSessionCreatedWithinWindow(
   options: EconomicHandoffOptions,
@@ -135,8 +139,8 @@ export function projectNameFromLocation(project: { canonical?: string; directory
 }
 
 /**
- * Tracks sessions created after the plugin was activated. Sessions that existed
- * before activation are never enrolled, which keeps the plugin non-retroactive.
+ * Tracks sessions enrolled by this plugin instance, whether from a creation
+ * event or by lazy attach on later activity.
  */
 export class SessionRegistry {
   private readonly created = new Map<string, ProjectRef>()
@@ -175,7 +179,7 @@ export interface EnrollInput {
   enabledSince?: number
 }
 
-/** Whether a newly created session should be enrolled by this plugin. */
+/** Whether a newly created session should be enrolled from its creation event. */
 export function shouldEnrollNewSession(input: EnrollInput | EconomicHandoffOptions, project?: ProjectRef, registry?: SessionRegistry, sessionID?: string, parentID?: string): boolean {
   // Backwards-friendly positional form (options, project, registry, sessionID, parentID).
   const args: EnrollInput = registry && sessionID && project
@@ -194,4 +198,23 @@ export function shouldEnrollNewSession(input: EnrollInput | EconomicHandoffOptio
     return false
   }
   return args.registry.observeCreated(args.sessionID, args.project)
+}
+
+export interface AttachInput {
+  options: EconomicHandoffOptions
+  project: ProjectRef
+  parentID?: string
+}
+
+/**
+ * Whether an existing (or previously missed) session may be attached lazily on
+ * its next activity. Creation time is intentionally not checked here: the
+ * attach path exists precisely for sessions created before activation. The
+ * caller must not act on the usage that triggered the attach; it only becomes
+ * the cycle baseline, so no historical work is replayed and no prompt storm
+ * happens when the plugin is enabled.
+ */
+export function shouldAttachExistingSession(input: AttachInput): boolean {
+  if (input.parentID) return false
+  return isProjectEnabled(input.options, input.project)
 }
