@@ -9,16 +9,19 @@ Economic Handoffer is a simple plugin that, using OpenCode events, automates a t
 
 ## Install and configure
 
-The plugin is a local package. Register it in the global OpenCode config
+The plugin is published on npm as `opencode-economic-handoffer` (current
+release candidate: `0.1.0-rc1`, available under the `rc` and `latest`
+dist-tags). Register it in the global OpenCode config
 (`~/.config/opencode/opencode.json` on Windows:
-`C:\Users\example\.config\opencode\opencode.json`) using the object plugin form:
+`C:\Users\example\.config\opencode\opencode.json`) using the object plugin form
+with the npm package name:
 
 ```json
 {
   "plugins": [
     "C:\\Users\\example\\.config\\openchamber\\plugins\\openchamber",
     {
-      "package": "C:\\Users\\example\\git\\economic-handoffer",
+      "package": "opencode-economic-handoffer",
       "options": {
         "noReasoningOnReading": false,
         "limit1": 150000,
@@ -32,6 +35,9 @@ The plugin is a local package. Register it in the global OpenCode config
   ]
 }
 ```
+
+For local development, replace `"package"` with the repository path
+(`C:\\Users\\example\\git\\economic-handoffer`).
 
 Keep every other top-level field (for example `compaction` and `websearch`) and the
 existing `openchamber` plugin string. OpenCode reloads configuration live; no service
