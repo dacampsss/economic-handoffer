@@ -1,5 +1,9 @@
 # Economic Handoffer
 
+[![npm](https://img.shields.io/npm/v/opencode-economic-handoffer?style=for-the-badge&logo=npm&logoColor=white&color=CB3837)](https://www.npmjs.com/package/opencode-economic-handoffer) · ![opencode](https://img.shields.io/badge/opencode-000000?style=for-the-badge) · [![LGPLv3](https://img.shields.io/badge/LGPL--3.0-red?style=for-the-badge)](https://github.com/dacampsss/economic-handoffer/blob/main/LICENSE)
+
+[![sponsor](https://img.shields.io/badge/sponsor-30363D?style=for-the-badge&logo=GitHub-Sponsors&logoColor=white)](https://github.com/sponsors/dacampsss) · [![Ko-fi](https://img.shields.io/badge/Ko--fi-F16061?style=for-the-badge&logo=ko-fi&logoColor=white)](https://ko-fi.com/dacamps)
+
 Economic Handoffer is a simple plugin that, using OpenCode events, automates a typical workflow pipeline with AI agents: session pause -> handoff -> compression -> re-reading the handoff -> (repeat). By default (configurable), handoffs are generated using the same model as the session and with the same level of reasoning. Each session has a specific handoff file linked to its ID—which prevents any “race conditions” between workflows—stored in `<home>/.opencode/handoff/`. The default configuration values have been tested and are considered by the creator to be reasonable standards, given the common performance degradation in LLM models as context size increases.
 
 ## Requirements
