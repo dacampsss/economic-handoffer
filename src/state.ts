@@ -6,10 +6,11 @@
  * deterministically with fake timers and fake OpenCode APIs.
  *
  * Phases:
- *   idle -> (limit1 crossed) watchdog armed
- *        -> (limit2 crossed) writing -> compacting -> reading -> idle
+ *   idle -> (context >= limit1) watchdog armed
+ *        -> (context >= limit2) writing -> compacting -> reading -> idle
  *   Any step failure -> backoff -> retry same step (bounded attempts)
  *   Interruption / session removal / exhausted retries -> safe idle/aborted
+ *   Compaction lowers the context, so fixed limit1/limit2 apply to every cycle.
  *
  * The plugin side (src/index.ts) translates OpenCode events/hooks into these
  * handler calls and performs the actual prompt/compact calls.
@@ -53,7 +54,8 @@ export interface HandoffRuntimeAdapter {
     metadata: Record<string, unknown>
   }): Promise<PromptResult>
   compact(input: { sessionID: string; delivery: "queue" }): Promise<CompactResult>
-  readUsage(sessionID: string): Promise<number>
+  /** Current context-window tokens of the session, or undefined if unavailable. */
+  readContext(sessionID: string): Promise<number | undefined>
   handoffState(path: string): HandoffFileState
   log(level: "info" | "warn" | "error", message: string): void
 }
@@ -79,7 +81,6 @@ export interface SessionPipelineConfig {
 export interface PipelineSnapshot {
   readonly phase: PipelinePhase
   readonly cycle: number
-  readonly cycleFloor: number
   readonly usage: number
   readonly readingTurn: boolean
   readonly handoffPath?: string
@@ -108,8 +109,9 @@ function errorMessage(error: unknown): string {
 export class SessionPipeline {
   private phase: PipelinePhase = "idle"
   private cycle = 0
-  private cycleFloor = 0
   private usage = 0
+  /** Context observed when an existing session was attached; same-value updates are ignored. */
+  private attachBaseline: number | undefined = undefined
   private readingTurn = false
   private plan: HandoffPlan | undefined
   private attempts = { write: 0, compact: 0, read: 0 }
@@ -132,12 +134,12 @@ export class SessionPipeline {
     this.freshnessMs = Math.max(0, config.writeFreshnessToleranceMs ?? DEFAULT_FRESHNESS_MS)
     const interval = config.watchdogIntervalMs ?? WATCHDOG_INTERVAL_MS
     this.watchdog = new LimitWatchdog(
-      () => cycleThresholds(this.config.options, this.cycleFloor),
+      () => cycleThresholds(this.config.options),
       {
-        onArm: (info) => this.log("info", `watchdog armed at ${info.usage} (warn ${info.warnAt}, compact ${info.compactAt})`),
-        onTick: () => this.refreshUsageForWatchdog(),
+        onArm: (info) => this.log("info", `watchdog armed at context ${info.usage} (warn ${info.warnAt}, compact ${info.compactAt})`),
+        onTick: () => this.refreshContextForWatchdog(),
         onFire: (info) => {
-          this.log("info", `limit2 reached at ${info.usage}; starting handoff pipeline`)
+          this.log("info", `limit2 reached at context ${info.usage}; starting handoff pipeline`)
           this.startPipeline()
         },
         onCancel: (info) => this.log("info", `watchdog cancelled: ${info.reason}`),
@@ -154,7 +156,6 @@ export class SessionPipeline {
     return {
       phase: this.phase,
       cycle: this.cycle,
-      cycleFloor: this.cycleFloor,
       usage: this.usage,
       readingTurn: this.readingTurn,
       handoffPath: this.plan?.path,
@@ -176,50 +177,56 @@ export class SessionPipeline {
   }
 
   /**
-   * Feed cumulative usage (tokens.input + tokens.output). When idle this arms,
-   * fires or cancels the watchdog; while a pipeline is active it only records
-   * the latest usage so duplicate triggers are impossible.
+   * Feed current context-window usage (the total tokens of the latest assistant
+   * response, zero right after compaction). When idle this arms, fires or
+   * cancels the watchdog; while a pipeline is active it only records the latest
+   * usage so duplicate triggers are impossible.
    */
   handleUsage(usage: number): void {
     if (this.phase === "aborted") return
     if (!Number.isFinite(usage) || usage < 0) return
     this.usage = usage
     if (this.phase !== "idle") return
+    if (this.attachBaseline !== undefined) {
+      // Ignore duplicate updates at the context observed at attach; any changed
+      // context (growth or a compacted drop) is evaluated normally.
+      if (usage === this.attachBaseline) return
+      this.attachBaseline = undefined
+    }
     if (this.settling) return
     this.watchdog.update(usage)
   }
 
   /**
    * Attach to a session that existed before activation (or was missed by a
-   * plugin restart). The observed usage becomes the cycle baseline, shifted by
-   * one token so the attach event itself can never trigger a handoff. Any later
-   * growth is evaluated against the normal limits, which keeps the cumulative
-   * ceiling intact without replaying history or flooding old sessions with
-   * prompts at enable time.
+   * plugin restart). The observed context becomes a baseline: the attach itself
+   * and duplicate updates with the same value never act. Any changed context is
+   * evaluated against the fixed limits (already over limit2 fires on the next
+   * changed growth; a drop cancels/does not fire), without replaying history or
+   * flooding old sessions with prompts at enable time.
    */
   attachExistingSession(usage: number): void {
     if (this.phase !== "idle" || this.cycle !== 0) return
     if (!Number.isFinite(usage) || usage < 0) return
     this.usage = usage
-    const compactAt = Math.max(usage + 1, this.config.options.limit2)
-    this.cycleFloor = Math.max(0, compactAt - this.config.options.limit2)
+    this.attachBaseline = usage
     this.log(
       "info",
-      `lazy-attached at usage ${usage}; no action until usage grows (next warn at ${this.cycleFloor + this.config.options.limit1}, compact at ${this.cycleFloor + this.config.options.limit2})`,
+      `lazy-attached at context ${usage}; no action until context changes (warn ${this.config.options.limit1}, compact ${this.config.options.limit2})`,
     )
   }
 
-  private refreshUsageForWatchdog(): void {
-    if (this.phase !== "idle") return
-    let pending: Promise<number>
+  private refreshContextForWatchdog(): void {
+    if (this.phase !== "idle" || this.settling) return
+    let pending: Promise<number | undefined>
     try {
-      pending = this.adapter.readUsage(this.config.sessionID)
+      pending = this.adapter.readContext(this.config.sessionID)
     } catch {
       return
     }
     pending.then(
       (usage) => {
-        if (this.phase === "idle") this.handleUsage(usage)
+        if (this.phase === "idle" && !this.settling && usage !== undefined) this.handleUsage(usage)
       },
       () => undefined,
     )
@@ -234,7 +241,7 @@ export class SessionPipeline {
       this.pendingInboxID = undefined
       this.finishCycle()
     } else if (this.phase === "idle") {
-      this.refreshUsageForWatchdog()
+      this.refreshContextForWatchdog()
     }
   }
 
@@ -281,6 +288,8 @@ export class SessionPipeline {
   handleDeleted(): void {
     this.clearRetryTimer()
     this.phase = "aborted"
+    this.settling = false
+    this.attachBaseline = undefined
     this.readingTurn = false
     this.pendingInboxID = undefined
     this.watchdog.cancel("session-removed")
@@ -289,6 +298,8 @@ export class SessionPipeline {
   dispose(): void {
     this.clearRetryTimer()
     this.phase = "aborted"
+    this.settling = false
+    this.attachBaseline = undefined
     this.readingTurn = false
     this.pendingInboxID = undefined
     this.watchdog.cancel("disposed")
@@ -297,6 +308,8 @@ export class SessionPipeline {
   private startPipeline(): void {
     if (this.phase !== "idle") return
     this.cycle += 1
+    this.settling = false
+    this.attachBaseline = undefined
     this.readingTurn = false
     this.pendingInboxID = undefined
     this.attempts = { write: 0, compact: 0, read: 0 }
@@ -453,31 +466,25 @@ export class SessionPipeline {
     this.pendingInboxID = undefined
     this.clearRetryTimer()
     const cycle = this.cycle
-    const baseline = this.usage
-    // Provisional floor from the latest event keeps the watchdog quiet while the
-    // authoritative usage is read from the session (reading-turn tokens may not
-    // have been delivered as an event yet).
+    // Read the authoritative context after compaction and the reading turn. While
+    // settling, usage updates are recorded but not evaluated so a stale value
+    // cannot fire or arm the watchdog before the fresh measurement arrives.
     this.settling = true
-    this.cycleFloor = baseline
-    this.watchdog.update(baseline)
     const apply = (measured: number | undefined): void => {
-      this.settling = false
       if (this.phase !== "idle" || this.cycle !== cycle) return
-      // Events that arrived while settling must not become the baseline: they are
-      // post-cycle usage and are evaluated against the completion floor below.
-      this.cycleFloor = Math.max(baseline, measured !== undefined && Number.isFinite(measured) && measured >= 0 ? measured : 0)
-      // Re-evaluate with the raised thresholds; usage that advanced during
-      // settling can legitimately start the next cycle.
+      this.settling = false
+      if (typeof measured === "number" && Number.isFinite(measured) && measured >= 0) this.usage = measured
+      // Re-evaluate with the fixed thresholds; context that already advanced
+      // after the measurement can legitimately arm or start the next cycle.
       this.watchdog.update(this.usage)
-      const floor = this.cycleFloor
       this.log(
         "info",
-        `handoff cycle ${cycle} completed; next warn at ${floor + this.config.options.limit1}, compact at ${floor + this.config.options.limit2}`,
+        `handoff cycle ${cycle} completed; context ${this.usage} (warn ${this.config.options.limit1}, compact ${this.config.options.limit2})`,
       )
     }
-    let pending: Promise<number>
+    let pending: Promise<number | undefined>
     try {
-      pending = this.adapter.readUsage(this.config.sessionID)
+      pending = this.adapter.readContext(this.config.sessionID)
     } catch {
       apply(undefined)
       return
@@ -492,12 +499,13 @@ export class SessionPipeline {
     if (this.phase === "aborted") return
     this.clearRetryTimer()
     this.phase = "idle"
+    this.settling = false
     this.readingTurn = false
     this.pendingInboxID = undefined
-    // Do not immediately re-trigger on the same usage; require a fresh limit2 delta.
-    this.cycleFloor = this.usage
+    // Keep the watchdog quiet while context stays in the pipeline zone; it can
+    // only re-arm after the context drops below limit2 and rises to limit1 again.
     this.watchdog.update(this.usage)
-    this.log("warn", `handoff cycle ${this.cycle} aborted (${reason}); re-arming from usage ${this.usage}`)
+    this.log("warn", `handoff cycle ${this.cycle} aborted (${reason}); context ${this.usage}`)
   }
 
   private clearRetryTimer(): void {

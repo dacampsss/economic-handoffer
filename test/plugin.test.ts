@@ -52,7 +52,10 @@ interface FakeCtxOptions {
   location?: { directory: string; project: { id: string; directory: string; canonical: string } }
   storageSeed?: Record<string, unknown>
   models?: Record<string, any[]>
-  tokens?: Record<string, number>
+  /** Context-window tokens returned as the latest assistant message for a session. */
+  contexts?: Record<string, number>
+  /** Exact context messages returned by `session.context` (overrides `contexts`). */
+  contextMessages?: Record<string, any[]>
   sessions?: Record<string, any>
 }
 
@@ -62,7 +65,10 @@ function createFakeCtx(config: FakeCtxOptions = {}) {
     project: { id: "proj_demo", directory: "C:\\repo\\demo", canonical: "C:\\repo\\demo" },
   }
   const storageData = new Map<string, unknown>(Object.entries(config.storageSeed ?? {}))
+  const contexts = new Map<string, number>(Object.entries(config.contexts ?? {}))
+  const contextMessages = new Map<string, any[]>(Object.entries(config.contextMessages ?? {}))
   const storageCalls: Array<{ op: string; key: string; value?: unknown }> = []
+  const sessionContextCalls: string[] = []
   const sessionPromptCalls: any[] = []
   const sessionCompactCalls: any[] = []
   const hooks = new Map<string, Array<(event: any) => void>>()
@@ -103,8 +109,21 @@ function createFakeCtx(config: FakeCtxOptions = {}) {
           location: { directory: location.directory },
           title: `session ${sessionID}`,
           ...info,
-          tokens: info.tokens ?? { input: config.tokens?.[sessionID] ?? 0, output: 0 },
         }
+      },
+      context: async ({ sessionID }: { sessionID: string }) => {
+        sessionContextCalls.push(sessionID)
+        if (contextMessages.has(sessionID)) return contextMessages.get(sessionID)
+        const value = contexts.get(sessionID)
+        if (value === undefined) return []
+        return [
+          { id: "msg_user", type: "user" },
+          {
+            id: "msg_assistant",
+            type: "assistant",
+            tokens: { input: value, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+          },
+        ]
       },
       prompt: async (input: any) => {
         sessionPromptCalls.push(input)
@@ -135,10 +154,13 @@ function createFakeCtx(config: FakeCtxOptions = {}) {
     location,
     storageData,
     storageCalls,
+    sessionContextCalls,
     sessionPromptCalls,
     sessionCompactCalls,
     hooks,
     disposed,
+    contexts,
+    contextMessages,
     get stream() {
       return stream
     },
@@ -176,6 +198,22 @@ const usageEvent = (total: number, sessionID = SESSION) => ({
   type: "session.usage.updated",
   data: { sessionID, cost: 0, tokens: { input: total, output: 0, reasoning: 0, cache: { read: 0, write: 0 } } },
 })
+
+/**
+ * Set the fake's current context for the session, push a usage update event and
+ * let the plugin's async context read settle. `payloadTokens` is the cumulative
+ * session total in the event payload, which the plugin must ignore.
+ */
+async function pushUsage(
+  fake: ReturnType<typeof createFakeCtx>,
+  context: number,
+  sessionID = SESSION,
+  payloadTokens = context,
+): Promise<void> {
+  fake.contexts.set(sessionID, context)
+  fake.stream!.push(usageEvent(payloadTokens, sessionID))
+  await tick()
+}
 
 const cleanups: Array<() => Promise<void> | void> = []
 type Cleanup = () => Promise<void> | void
@@ -230,32 +268,31 @@ describe("gating, lazy attach and creation windows", () => {
     await tick()
     expect(fake.sessionPromptCalls).toHaveLength(0)
 
-    // The old session's first usage attaches it lazily, without acting on that usage.
-    fake.stream!.push(usageEvent(200_000, "ses_existing"))
-    await tick()
+    // The old session's first usage attaches it lazily at the context read from
+    // the API, without acting on that update.
+    await pushUsage(fake, 200_000, "ses_existing")
+    expect(fake.sessionPromptCalls.filter((call) => call.sessionID === "ses_existing")).toHaveLength(0)
+    // Duplicate updates at the same observed context are ignored as well.
+    await pushUsage(fake, 200_000, "ses_existing")
     expect(fake.sessionPromptCalls.filter((call) => call.sessionID === "ses_existing")).toHaveLength(0)
 
-    // Growth beyond the observed baseline triggers the handoff with the normal limits.
-    fake.stream!.push(usageEvent(200_001, "ses_existing"))
-    await tick()
+    // A changed context over limit2 triggers the handoff with the normal limits.
+    await pushUsage(fake, 200_001, "ses_existing")
     const existingCalls = fake.sessionPromptCalls.filter((call) => call.sessionID === "ses_existing")
     expect(existingCalls).toHaveLength(1)
     expect(existingCalls[0].text).toContain("handoff-demo-ses_existing.md")
     expect(existingCalls[0].metadata.economicHandoff).toMatchObject({ kind: "write", sessionID: "ses_existing", cycle: 1 })
 
     // Non-matching project usage is ignored even on the lazy path.
-    fake.stream!.push(usageEvent(200_000, "ses_other_proj"))
-    await tick()
+    await pushUsage(fake, 200_000, "ses_other_proj")
     expect(fake.sessionPromptCalls.filter((call) => call.sessionID === "ses_other_proj")).toHaveLength(0)
 
-    // A genuinely new session is enrolled at creation with a fresh budget.
+    // A genuinely new session is enrolled at creation; 150k arms, 200k fires.
     fake.stream!.push(createdEvent({ sessionID: "ses_new", created: Date.now() + 1000, data: { sessionID: "ses_new" } }))
     await tick()
-    fake.stream!.push(usageEvent(150_000, "ses_new"))
-    await tick()
+    await pushUsage(fake, 150_000, "ses_new")
     expect(fake.sessionPromptCalls.filter((call) => call.sessionID === "ses_new")).toHaveLength(0)
-    fake.stream!.push(usageEvent(200_000, "ses_new"))
-    await tick()
+    await pushUsage(fake, 200_000, "ses_new")
     const newCalls = fake.sessionPromptCalls.filter((call) => call.sessionID === "ses_new")
     expect(newCalls).toHaveLength(1)
     expect(newCalls[0].text).toContain("handoff-demo-ses_new.md")
@@ -268,8 +305,7 @@ describe("gating, lazy attach and creation windows", () => {
     cleanups.push(cleanup)
     excluded.stream!.push(createdEvent())
     await tick()
-    excluded.stream!.push(usageEvent(200_000))
-    await tick()
+    await pushUsage(excluded, 200_000)
     expect(excluded.sessionPromptCalls).toHaveLength(0)
 
     const enabled = createFakeCtx({ pluginOptions: { globalEnable: true, projects: ["something-else"] } })
@@ -277,8 +313,7 @@ describe("gating, lazy attach and creation windows", () => {
     cleanups.push(cleanup2)
     enabled.stream!.push(createdEvent())
     await tick()
-    enabled.stream!.push(usageEvent(200_000))
-    await tick()
+    await pushUsage(enabled, 200_000)
     expect(enabled.sessionPromptCalls).toHaveLength(1)
   })
 
@@ -295,17 +330,91 @@ describe("gating, lazy attach and creation windows", () => {
     fake.stream!.push(createdEvent({ created: 4_000_000 }))
     await tick()
     // The old creation event is not enrolled, but its first usage attaches it
-    // lazily and must not trigger a prompt on that event.
-    fake.stream!.push(usageEvent(200_000))
-    await tick()
+    // lazily and must not trigger a prompt on that update.
+    await pushUsage(fake, 200_000)
     expect(fake.sessionPromptCalls).toHaveLength(0)
 
     fake.stream!.push(createdEvent({ sessionID: "ses_new_window", created: 6_000_000, data: { sessionID: "ses_new_window" } }))
     await tick()
-    fake.stream!.push(usageEvent(200_000, "ses_new_window"))
-    await tick()
+    await pushUsage(fake, 200_000, "ses_new_window")
     expect(fake.sessionPromptCalls).toHaveLength(1)
     expect(fake.sessionPromptCalls[0].sessionID).toBe("ses_new_window")
+  })
+
+  test("fresh instance attaching an already-over-limit session fires only on changed growth", async () => {
+    const fake = createFakeCtx({ pluginOptions: { projects: ["demo"] } })
+    const cleanup = await setup(fake.ctx)
+    cleanups.push(cleanup)
+
+    // The session is already over limit2 during lazy attach (context 230k).
+    await pushUsage(fake, 230_000, "ses_hot")
+    expect(fake.sessionPromptCalls).toHaveLength(0)
+    // Duplicate update at the same context never acts.
+    await pushUsage(fake, 230_000, "ses_hot")
+    expect(fake.sessionPromptCalls).toHaveLength(0)
+    // The next changed growth over limit2 fires once.
+    await pushUsage(fake, 230_001, "ses_hot")
+    const calls = fake.sessionPromptCalls.filter((call) => call.sessionID === "ses_hot")
+    expect(calls).toHaveLength(1)
+    expect(calls[0].metadata.economicHandoff).toMatchObject({ kind: "write", sessionID: "ses_hot", cycle: 1 })
+  })
+
+  test("fresh instance reload after compaction with low context does not re-fire", async () => {
+    const fake = createFakeCtx({ pluginOptions: { projects: ["demo"] } })
+    const cleanup = await setup(fake.ctx)
+    cleanups.push(cleanup)
+
+    // A completed cycle left the session compacted at 35k; a reload attaches at
+    // that baseline and even later low growth must not arm or fire anything.
+    await pushUsage(fake, 35_000, "ses_done")
+    await pushUsage(fake, 35_000, "ses_done")
+    await pushUsage(fake, 120_000, "ses_done")
+    expect(fake.sessionPromptCalls).toHaveLength(0)
+  })
+
+  test("usage.updated cumulative payload is ignored; context comes from session.context", async () => {
+    const fake = createFakeCtx({ pluginOptions: { projects: ["demo"] } })
+    const cleanup = await setup(fake.ctx)
+    cleanups.push(cleanup)
+
+    await pushUsage(fake, 40_000, "ses_payload", 9_999_999)
+    await pushUsage(fake, 40_000, "ses_payload", 9_999_999)
+    expect(fake.sessionPromptCalls).toHaveLength(0)
+    // Real context over limit2 with a tiny cumulative payload still fires.
+    await pushUsage(fake, 200_000, "ses_payload", 1)
+    expect(fake.sessionPromptCalls).toHaveLength(1)
+  })
+
+  test("compaction message resets context until the next assistant reply", async () => {
+    const fake = createFakeCtx({ pluginOptions: { projects: ["demo"] } })
+    const cleanup = await setup(fake.ctx)
+    cleanups.push(cleanup)
+    fake.stream!.push(createdEvent())
+    await tick()
+
+    fake.contextMessages.set(SESSION, [
+      { type: "assistant", tokens: { input: 200_000, output: 0, reasoning: 0, cache: { read: 0, write: 0 } } },
+      { type: "compaction", status: "completed", reason: "manual" },
+      { type: "user" },
+    ])
+    fake.stream!.push(usageEvent(9_999_999))
+    await tick()
+    expect(fake.sessionPromptCalls).toHaveLength(0)
+
+    // Next assistant reply after compaction: input+output+reasoning+cache = 200k.
+    fake.contextMessages.set(SESSION, [
+      { type: "assistant", tokens: { input: 200_000, output: 0, reasoning: 0, cache: { read: 0, write: 0 } } },
+      { type: "compaction", status: "completed", reason: "manual" },
+      { type: "user" },
+      {
+        type: "assistant",
+        tokens: { input: 100_000, output: 0, reasoning: 50_000, cache: { read: 40_000, write: 10_000 } },
+      },
+    ])
+    fake.stream!.push(usageEvent(9_999_999))
+    await tick()
+    expect(fake.sessionPromptCalls).toHaveLength(1)
+    expect(fake.sessionPromptCalls[0].metadata.economicHandoff).toMatchObject({ kind: "write", cycle: 1 })
   })
 
   test("enabling global mode for the first time records enabledSince in storage", async () => {
@@ -332,15 +441,14 @@ describe("full pipeline with reasoning override hooks", () => {
     const models = {
       p: [{ id: "m", variants: [{ id: "high" }, { id: "none" }, { id: "low" }] }],
     }
-    const fake = createFakeCtx({ pluginOptions: { globalEnable: true, noReasoningOnReading: true }, models, tokens: { [SESSION]: 230_000 } })
+    const fake = createFakeCtx({ pluginOptions: { globalEnable: true, noReasoningOnReading: true }, models })
     const cleanup = await setup(fake.ctx)
     cleanups.push(cleanup)
     expect([...fake.hooks.keys()].sort()).toEqual(["context", "experimental.idle", "experimental.model.resolve", "prompt"])
 
     fake.stream!.push(createdEvent())
     await tick()
-    fake.stream!.push(usageEvent(200_000))
-    await tick()
+    await pushUsage(fake, 200_000)
     expect(fake.sessionPromptCalls).toHaveLength(1)
     const writeCall = fake.sessionPromptCalls[0]!
     const handoffPath = resolveHandoffPath({
@@ -395,18 +503,23 @@ describe("full pipeline with reasoning override hooks", () => {
     fake.callHook("context", ctxEvent)
     expect(ctxEvent.options).toEqual({})
 
-    // Reading turn ends: normal reasoning is restored for subsequent turns.
+    // Reading turn ends after compaction lowered the context: normal reasoning
+    // is restored for subsequent turns and the cycle completes at the fresh 35k.
+    fake.contexts.set(SESSION, 35_000)
     fake.callHook("experimental.idle", { sessionID: SESSION, background: [] })
+    await tick()
     const normalModel = { providerID: "p", id: "m", variant: "high" }
     fake.callHook("experimental.model.resolve", { sessionID: SESSION, agent: "build", kind: "primary", model: normalModel })
     expect(normalModel).toEqual({ providerID: "p", id: "m", variant: "high" })
 
-    // Next cycle re-arms relative to usage at completion (230000): 430000 fires.
-    fake.stream!.push(usageEvent(429_999))
-    await tick()
+    // Next cycle uses the same fixed limits: 150k arms, 200k fires (149,999 is quiet).
+    await pushUsage(fake, 149_999)
     expect(fake.sessionPromptCalls).toHaveLength(2)
-    fake.stream!.push(usageEvent(430_000))
-    await tick()
+    await pushUsage(fake, 150_000)
+    expect(fake.sessionPromptCalls).toHaveLength(2)
+    await pushUsage(fake, 199_999)
+    expect(fake.sessionPromptCalls).toHaveLength(2)
+    await pushUsage(fake, 200_000)
     expect(fake.sessionPromptCalls).toHaveLength(3)
     expect(fake.sessionPromptCalls[2].text).toContain("Update the existing handoff file IN PLACE")
   })
@@ -418,8 +531,7 @@ describe("full pipeline with reasoning override hooks", () => {
     cleanups.push(cleanup)
     fake.stream!.push(createdEvent())
     await tick()
-    fake.stream!.push(usageEvent(200_000))
-    await tick()
+    await pushUsage(fake, 200_000)
 
     const handoffPath = resolveHandoffPath({
       projectNameOrPath: fake.location.project.canonical,
@@ -446,8 +558,10 @@ describe("full pipeline with reasoning override hooks", () => {
     fake.callHook("experimental.model.resolve", { sessionID: SESSION, agent: "build", kind: "primary", model: { providerID: "p", id: "m2" } })
     fake.callHook("context", nextRequest)
     expect(nextRequest.options).toEqual({ reasoningEffort: "low" })
-    // Reading turn ends: no fallback afterwards.
+    // Reading turn ends after compaction lowered the context: no fallback afterwards.
+    fake.contexts.set(SESSION, 20_000)
     fake.callHook("experimental.idle", { sessionID: SESSION, background: [] })
+    await tick()
     const afterRequest = { sessionID: SESSION, model: { providerID: "p", id: "m2" }, options: {} as Record<string, unknown> }
     fake.callHook("experimental.model.resolve", { sessionID: SESSION, agent: "build", kind: "primary", model: { providerID: "p", id: "m2" } })
     fake.callHook("context", afterRequest)
@@ -461,8 +575,7 @@ describe("full pipeline with reasoning override hooks", () => {
     cleanups.push(cleanup)
     fake.stream!.push(createdEvent())
     await tick()
-    fake.stream!.push(usageEvent(200_000))
-    await tick()
+    await pushUsage(fake, 200_000)
     const handoffPath = resolveHandoffPath({
       projectNameOrPath: fake.location.project.canonical,
       sessionID: SESSION,

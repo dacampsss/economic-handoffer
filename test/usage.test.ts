@@ -2,27 +2,29 @@ import { describe, expect, test } from "bun:test"
 import { DEFAULT_OPTIONS } from "../src/options.ts"
 import {
   classifyUsage,
+  contextUsage,
   cycleThresholds,
   LimitWatchdog,
   reduceWatchdog,
-  totalUsage,
   type WatchdogState,
   type WatchdogTimerApi,
 } from "../src/usage.ts"
 
-describe("token usage", () => {
-  test("total is input + output, ignoring reasoning and cache", () => {
-    expect(totalUsage({ input: 100, output: 50, reasoning: 999, cache: { read: 5000, write: 7000 } })).toBe(150)
+describe("context usage", () => {
+  test("context is input + output + reasoning + cache read + cache write", () => {
+    expect(contextUsage({ input: 100, output: 50, reasoning: 999, cache: { read: 5000, write: 7000 } })).toBe(13_149)
   })
 
   test("missing or invalid values count as zero", () => {
-    expect(totalUsage(undefined)).toBe(0)
-    expect(totalUsage({ input: -3, output: Number.NaN })).toBe(0)
+    expect(contextUsage(undefined)).toBe(0)
+    expect(contextUsage(null)).toBe(0)
+    expect(contextUsage({ input: -3, output: Number.NaN })).toBe(0)
+    expect(contextUsage({ input: -3, output: 10, reasoning: -5, cache: { read: Number.NaN, write: 7 } })).toBe(17)
   })
 
-  test("cycle thresholds are relative to cycle floor", () => {
-    expect(cycleThresholds(DEFAULT_OPTIONS, 0)).toEqual({ warnAt: 150000, compactAt: 200000 })
-    expect(cycleThresholds(DEFAULT_OPTIONS, 200000)).toEqual({ warnAt: 350000, compactAt: 400000 })
+  test("cycle thresholds are absolute context limits for every cycle", () => {
+    expect(cycleThresholds(DEFAULT_OPTIONS)).toEqual({ warnAt: 150_000, compactAt: 200_000 })
+    expect(cycleThresholds({ ...DEFAULT_OPTIONS, limit1: 120_000, limit2: 150_000 })).toEqual({ warnAt: 120_000, compactAt: 150_000 })
   })
 
   test("classifyUsage boundaries", () => {
@@ -67,6 +69,29 @@ describe("watchdog reducer", () => {
 
   test("stays quiet below limit1 when not armed", () => {
     expect(reduceWatchdog({ zone: "below", armed: false }, 10, t).event.type).toBe("noop")
+  })
+
+  test("does not re-fire while context stays high, and re-arms after context drops", () => {
+    let r = reduceWatchdog({ zone: "below", armed: false }, 200, t)
+    expect(r.event.type).toBe("fire")
+    let state = r.state
+    // Still in the pipeline zone: no duplicate fire.
+    r = reduceWatchdog(state, 250, t)
+    expect(r.event.type).toBe("noop")
+    state = r.state
+    // Context drops (e.g. manual /compact) -> quiet below limit1, then arms again.
+    r = reduceWatchdog(state, 120, t)
+    expect(r.event.type).toBe("noop")
+    expect(r.state).toEqual({ zone: "below", armed: false })
+    state = r.state
+    r = reduceWatchdog(state, 150, t)
+    expect(r.event).toEqual({ type: "arm", usage: 150, warnAt: 150, compactAt: 200 })
+    state = r.state
+    r = reduceWatchdog(state, 199, t)
+    expect(r.event.type).toBe("noop")
+    state = r.state
+    r = reduceWatchdog(state, 200, t)
+    expect(r.event).toEqual({ type: "fire", usage: 200 })
   })
 })
 
@@ -180,30 +205,28 @@ describe("LimitWatchdog side effects", () => {
     expect(events).toEqual(["cancel:session-removed", "cancel:disposed"])
   })
 
-  test("re-arms for next cycle with raised thresholds", () => {
+  test("re-arms after context drops out of the pipeline zone", () => {
     const timers = fakeTimers()
-    let floor = 0
     const fired: number[] = []
     const wd = new LimitWatchdog(
-      () => cycleThresholds(DEFAULT_OPTIONS, floor),
+      () => cycleThresholds(DEFAULT_OPTIONS),
       {
-        onFire: (i) => {
-          fired.push(i.usage)
-          floor = i.usage
-        },
+        onFire: (i) => fired.push(i.usage),
       },
       timers.api,
       1000,
     )
-    wd.update(200000)
-    expect(fired).toEqual([200000])
-    wd.update(349999)
+    wd.update(200_000)
+    expect(fired).toEqual([200_000])
+    wd.update(250_000)
+    expect(fired).toEqual([200_000])
+    wd.update(149_999)
     expect(wd.isArmed).toBe(false)
-    wd.update(350000)
+    wd.update(150_000)
     expect(wd.isArmed).toBe(true)
-    wd.update(399999)
-    expect(fired).toEqual([200000])
-    wd.update(400000)
-    expect(fired).toEqual([200000, 400000])
+    wd.update(199_999)
+    expect(fired).toEqual([200_000])
+    wd.update(200_000)
+    expect(fired).toEqual([200_000, 200_000])
   })
 })

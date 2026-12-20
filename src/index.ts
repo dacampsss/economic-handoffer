@@ -1,15 +1,18 @@
 /**
  * Economic Handoffer — OpenCode V2 server plugin entry point.
  *
- * Wires OpenCode events/hooks to the pure `SessionPipeline` state machine:
- *   session usage update -> limit1 watchdog / limit2 pipeline
+ * Wires OpenCode events/hooks to the pure `SessionPipeline` state machine,
+ * triggered by the session's current context-window usage (OpenChamber's
+ * "Contexto": total tokens of the latest assistant response):
+ *   context update -> limit1 watchdog / limit2 pipeline
  *   pipeline: tagged handoff write prompt -> compaction -> tagged read prompt
  *   reading turn (optional): lowest reasoning via per-request model resolve
  *
  * The plugin is completely inert when `globalEnable` is false and `projects`
  * is empty (the defaults). New sessions are enrolled from their creation event;
  * sessions that already existed are attached lazily on their next usage update,
- * without acting on the history that triggered the attach.
+ * reading their current context without acting on the history that triggered
+ * the attach.
  */
 import { existsSync, statSync } from "node:fs"
 import { Plugin } from "@opencode/plugin"
@@ -34,7 +37,7 @@ import {
   type ModelInfoLike,
 } from "./reasoning.ts"
 import { SessionPipeline, type HandoffFileState, type HandoffRuntimeAdapter } from "./state.ts"
-import { totalUsage } from "./usage.ts"
+import { contextUsage } from "./usage.ts"
 
 export const PLUGIN_ID = "economic-handoffer"
 
@@ -53,6 +56,8 @@ const EVENT_TYPES = [
 interface RuntimeEntry {
   pipeline: SessionPipeline
   awaitingContextFallback: boolean
+  /** Monotonic sequence for async context reads triggered by usage events. */
+  contextSeq: number
 }
 
 interface SessionInfoLike {
@@ -60,8 +65,29 @@ interface SessionInfoLike {
   parentID?: string
   projectID?: string
   title?: string
-  tokens?: Parameters<typeof totalUsage>[0]
   location?: { directory?: string }
+}
+
+interface ContextMessageLike {
+  type?: string
+  tokens?: Parameters<typeof contextUsage>[0]
+}
+
+/**
+ * Context-window tokens from `session.context`: the total tokens of the latest
+ * assistant response, or zero when a compaction item follows the last assistant
+ * (the context has been reset and OpenChamber shows no active context until the
+ * next assistant reply).
+ */
+function contextFromMessages(messages: unknown): number | undefined {
+  if (!Array.isArray(messages)) return undefined
+  for (let index = messages.length - 1; index >= 0; index--) {
+    const message = messages[index] as ContextMessageLike | null | undefined
+    if (!message || typeof message !== "object") continue
+    if (message.type === "compaction") return 0
+    if (message.type === "assistant") return contextUsage(message.tokens)
+  }
+  return 0
 }
 
 function log(level: "info" | "warn" | "error", message: string): void {
@@ -140,8 +166,23 @@ export default Plugin.define({
     const registry = new SessionRegistry()
     const runtimes = new Map<string, RuntimeEntry>()
     const ignoredSessions = new Set<string>()
-    const pendingAttach = new Map<string, number>()
+    const pendingAttach = new Set<string>()
     let disposed = false
+
+    /**
+     * Read the current context-window usage from the session message context.
+     * Returns undefined on missing/failed reads so callers ignore the update.
+     */
+    const readContext = async (sessionID: string): Promise<number | undefined> => {
+      try {
+        const session = ctx.session as { context?: (input: { sessionID: string }) => Promise<unknown> }
+        if (typeof session.context !== "function") return undefined
+        return contextFromMessages(await session.context({ sessionID }))
+      } catch (error) {
+        log("warn", `[${sessionID}] could not read session context: ${String(error)}`)
+        return undefined
+      }
+    }
 
     const instanceProject = (): ProjectRef => ({
       id: ctx.location?.project?.id,
@@ -176,10 +217,7 @@ export default Plugin.define({
           const item = (await ctx.session.compact({ sessionID: input.sessionID, delivery: input.delivery } as never)) as { id?: string } | undefined
           return { id: typeof item?.id === "string" ? item.id : undefined }
         },
-        readUsage: async (id) => {
-          const info = (await ctx.session.get({ sessionID: id } as never)) as { tokens?: Parameters<typeof totalUsage>[0] } | undefined
-          return totalUsage(info?.tokens)
-        },
+        readContext: (id) => readContext(id),
         handoffState: readHandoffFileState,
         log: (level, message) => log(level, message),
       }
@@ -192,25 +230,28 @@ export default Plugin.define({
         },
         adapter,
       )
-      return { pipeline, awaitingContextFallback: false }
+      return { pipeline, awaitingContextFallback: false, contextSeq: 0 }
+    }
+
+    /** Refresh context for a tracked session; stale async reads are discarded. */
+    const refreshContext = async (sessionID: string, entry: RuntimeEntry, seq: number): Promise<void> => {
+      const context = await readContext(sessionID)
+      if (disposed || context === undefined) return
+      if (runtimes.get(sessionID) !== entry || entry.contextSeq !== seq) return
+      entry.pipeline.handleUsage(context)
     }
 
     /**
      * Attach a session that was not enrolled from a creation event. This is the
-     * path for sessions that already existed when the plugin was enabled (or
-     * when it restarted). It never acts on the event that triggered the attach:
-     * the pipeline records that usage as its baseline, and only later growth can
-     * arm the watchdog or start a handoff.
+     * path for sessions that already existed when the plugin was enabled (or when
+     * it restarted). It reads the current context from the API and never acts on
+     * the update that triggered the attach: the pipeline records that context as
+     * its baseline, and only a changed context can arm the watchdog or start a
+     * handoff (a drop after attach does not fire).
      */
-    const attachExistingSession = async (sessionID: string, usageHint: number | undefined): Promise<void> => {
-      if (disposed || runtimes.has(sessionID) || ignoredSessions.has(sessionID)) return
-      if (pendingAttach.has(sessionID)) {
-        if (usageHint !== undefined) {
-          pendingAttach.set(sessionID, Math.max(pendingAttach.get(sessionID) ?? 0, usageHint))
-        }
-        return
-      }
-      pendingAttach.set(sessionID, usageHint ?? 0)
+    const attachExistingSession = async (sessionID: string): Promise<void> => {
+      if (disposed || runtimes.has(sessionID) || ignoredSessions.has(sessionID) || pendingAttach.has(sessionID)) return
+      pendingAttach.add(sessionID)
       try {
         const info = (await ctx.session.get({ sessionID } as never)) as SessionInfoLike | undefined
         if (!info) return
@@ -228,12 +269,17 @@ export default Plugin.define({
           return
         }
         if (disposed || ignoredSessions.has(sessionID) || runtimes.has(sessionID)) return
+        const observed = await readContext(sessionID)
+        if (observed === undefined) {
+          log("warn", `[${sessionID}] could not read context while attaching; will retry on the next update`)
+          return
+        }
+        if (disposed || ignoredSessions.has(sessionID) || runtimes.has(sessionID)) return
         const entry = createRuntime(sessionID, info.title)
-        const observed = Math.max(pendingAttach.get(sessionID) ?? 0, totalUsage(info.tokens))
         entry.pipeline.attachExistingSession(observed)
         runtimes.set(sessionID, entry)
         registry.observeCreated(sessionID, project)
-        log("info", `[${sessionID}] attached existing session at ${observed} tokens`)
+        log("info", `[${sessionID}] attached existing session at context ${observed}`)
       } catch (error) {
         log("warn", `could not attach existing session ${sessionID}: ${String(error)}`)
       } finally {
@@ -296,14 +342,18 @@ export default Plugin.define({
       if (!entry) {
         // Sessions that existed before activation (or before a plugin restart)
         // are attached lazily on their next usage update, without acting on it.
-        if (type === "session.usage.updated") void attachExistingSession(sessionID, totalUsage(data.tokens))
+        if (type === "session.usage.updated") void attachExistingSession(sessionID)
         return
       }
 
       switch (type) {
-        case "session.usage.updated":
-          entry.pipeline.handleUsage(totalUsage(data.tokens))
+        case "session.usage.updated": {
+          // The event payload carries cumulative session usage, not context-window
+          // usage; read the latest assistant message tokens from the API instead.
+          const seq = ++entry.contextSeq
+          void refreshContext(sessionID, entry, seq)
           break
+        }
         case "session.idle":
           entry.awaitingContextFallback = false
           entry.pipeline.handleIdle()

@@ -15,7 +15,7 @@ class FakeAdapter implements HandoffRuntimeAdapter {
   private timerSeq = 1
   calls: Array<{ type: "prompt" | "compact"; [key: string]: unknown }> = []
   files = new Map<string, number>()
-  usage = 0
+  context: number | undefined = 0
   logs: Array<{ level: string; message: string }> = []
   failPrompt: Array<Error | undefined> = []
   failCompact: Array<Error | undefined> = []
@@ -45,8 +45,8 @@ class FakeAdapter implements HandoffRuntimeAdapter {
     if (failure) return Promise.reject(failure)
     return Promise.resolve({ id: `msg_c${++this.compactSeq}` })
   }
-  readUsage(): Promise<number> {
-    return Promise.resolve(this.usage)
+  readContext(): Promise<number | undefined> {
+    return Promise.resolve(this.context)
   }
   handoffState(path: string): { exists: boolean; mtimeMs?: number } {
     if (!this.files.has(path)) return { exists: false }
@@ -148,16 +148,18 @@ describe("limit2 pipeline order (incremental)", () => {
     expect(pipeline.isReadingTurn()).toBe(true)
     expect(pipeline.snapshot().phase).toBe("reading")
 
-    // Usage grows during the reading turn; idle finishes the cycle and raises thresholds
-    pipeline.handleUsage(215_000)
+    // Context dropped after compaction; the reading turn ends with a small context.
+    adapter.context = 35_000
+    pipeline.handleUsage(35_000)
     pipeline.handleIdle()
+    await flush()
     expect(pipeline.isReadingTurn()).toBe(false)
-    expect(pipeline.snapshot()).toMatchObject({ phase: "idle", cycle: 1, cycleFloor: 215_000, watchdogArmed: false })
+    expect(pipeline.snapshot()).toMatchObject({ phase: "idle", cycle: 1, usage: 35_000, watchdogArmed: false })
     expect(adapter.calls.map((c) => c.type)).toEqual(["prompt", "compact", "prompt"])
     await flush()
   })
 
-  test("does not re-trigger while usage stays above limit2, but re-arms for the next cycle", async () => {
+  test("finishes a cycle at the fresh post-compaction context", async () => {
     const adapter = new FakeAdapter()
     const pipeline = makePipeline(adapter)
     adapter.files.set(HANDOFF_PATH, adapter.nowMs)
@@ -166,24 +168,24 @@ describe("limit2 pipeline order (incremental)", () => {
     pipeline.handleIdle()
     adapter.nowMs += 10
     pipeline.handleCompactionEnded()
+    // The latest event still carries a pre-compaction value; the cycle completion
+    // reads the authoritative context from the session instead.
+    pipeline.handleUsage(190_000)
+    adapter.context = 28_000
     adapter.nowMs += 10
     pipeline.handleIdle()
-    const afterFirst = adapter.prompts().length
-    expect(afterFirst).toBe(2)
-
-    // Same usage and even much higher within the previous cycle's budget: no new cycle
-    pipeline.handleUsage(215_000)
-    pipeline.handleUsage(300_000)
-    expect(adapter.prompts()).toHaveLength(2)
-    expect(pipeline.snapshot().phase).toBe("idle")
-    // floor=215000 => warn at 365000, compact at 415000; 300000 is still below both.
-    expect(pipeline.snapshot().watchdogArmed).toBe(false)
     await flush()
+    expect(pipeline.snapshot()).toMatchObject({ phase: "idle", cycle: 1, usage: 28_000, watchdogArmed: false })
+    expect(adapter.prompts()).toHaveLength(2)
+    // Low post-compaction context stays quiet.
+    pipeline.handleUsage(50_000)
+    expect(adapter.prompts()).toHaveLength(2)
+    expect(pipeline.snapshot().watchdogArmed).toBe(false)
   })
 })
 
 describe("cycle re-arm thresholds", () => {
-  test("next cycle needs floor + limit1 to arm and floor + limit2 to fire", async () => {
+  test("next cycle uses the same absolute limits: 150k arms and 200k fires", async () => {
     const adapter = new FakeAdapter()
     const pipeline = makePipeline(adapter)
     adapter.files.set(HANDOFF_PATH, adapter.nowMs)
@@ -193,20 +195,22 @@ describe("cycle re-arm thresholds", () => {
     pipeline.handleIdle()
     adapter.nowMs += 10
     pipeline.handleCompactionEnded()
+    adapter.context = 30_000
+    pipeline.handleUsage(30_000)
     adapter.nowMs += 10
     pipeline.handleIdle()
-    expect(pipeline.snapshot().cycleFloor).toBe(200_000)
-    expect(adapter.prompts()).toHaveLength(2)
     await flush()
+    expect(adapter.prompts()).toHaveLength(2)
+    expect(pipeline.snapshot()).toMatchObject({ phase: "idle", cycle: 1, usage: 30_000, watchdogArmed: false })
 
-    pipeline.handleUsage(349_999)
+    pipeline.handleUsage(149_999)
     expect(adapter.prompts()).toHaveLength(2)
     expect(pipeline.snapshot().watchdogArmed).toBe(false)
-    pipeline.handleUsage(350_000)
+    pipeline.handleUsage(150_000)
     expect(pipeline.snapshot().watchdogArmed).toBe(true)
-    pipeline.handleUsage(399_999)
+    pipeline.handleUsage(199_999)
     expect(adapter.prompts()).toHaveLength(2)
-    pipeline.handleUsage(400_000)
+    pipeline.handleUsage(200_000)
     expect(adapter.prompts("write")).toHaveLength(2)
     const secondWrite = adapter.prompts("write")[1]!
     expect(secondWrite.text).toContain(HANDOFF_PATH)
@@ -218,24 +222,44 @@ describe("cycle re-arm thresholds", () => {
 })
 
 describe("lazy attach for existing sessions", () => {
-  test("attaches at the observed usage and only reacts to later growth", async () => {
+  test("attaches at the observed context and ignores same-value updates until context changes", async () => {
     const adapter = new FakeAdapter()
     const pipeline = makePipeline(adapter)
 
     pipeline.attachExistingSession(230_000)
     expect(adapter.prompts()).toHaveLength(0)
-    expect(pipeline.snapshot()).toMatchObject({ phase: "idle", usage: 230_000, cycleFloor: 30_001, watchdogArmed: false })
+    expect(pipeline.snapshot()).toMatchObject({ phase: "idle", usage: 230_000, watchdogArmed: false })
 
-    // The attach event itself and duplicate updates at the same usage never act.
+    // The attach event itself and duplicate updates at the same context never act.
+    pipeline.handleUsage(230_000)
     pipeline.handleUsage(230_000)
     expect(adapter.prompts()).toHaveLength(0)
-    expect(pipeline.snapshot().watchdogArmed).toBe(true)
+    expect(pipeline.snapshot().watchdogArmed).toBe(false)
 
-    // Any growth beyond the observed baseline keeps the cumulative ceiling and fires.
+    // Any changed context is evaluated against the fixed limits; still over limit2 fires.
     pipeline.handleUsage(230_001)
     expect(adapter.prompts("write")).toHaveLength(1)
     expect(pipeline.snapshot().phase).toBe("writing")
     expect((adapter.prompts("write")[0]!.metadata as any).economicHandoff.cycle).toBe(1)
+  })
+
+  test("a changed drop after attaching over limit2 does not fire; absolute thresholds then apply", async () => {
+    const adapter = new FakeAdapter()
+    const pipeline = makePipeline(adapter)
+
+    pipeline.attachExistingSession(250_000)
+    pipeline.handleUsage(250_000)
+    expect(adapter.prompts()).toHaveLength(0)
+    // Drop (e.g. manual /compact before the next growth) cancels/never fires.
+    pipeline.handleUsage(40_000)
+    expect(adapter.prompts()).toHaveLength(0)
+    expect(pipeline.snapshot()).toMatchObject({ phase: "idle", usage: 40_000, watchdogArmed: false })
+    // Fixed absolute limits still apply afterwards.
+    pipeline.handleUsage(150_000)
+    expect(adapter.prompts()).toHaveLength(0)
+    expect(pipeline.snapshot().watchdogArmed).toBe(true)
+    pipeline.handleUsage(200_000)
+    expect(adapter.prompts("write")).toHaveLength(1)
   })
 
   test("attaching below the hard limit keeps the absolute thresholds", async () => {
@@ -243,12 +267,23 @@ describe("lazy attach for existing sessions", () => {
     const pipeline = makePipeline(adapter)
 
     pipeline.attachExistingSession(100_000)
-    expect(pipeline.snapshot()).toMatchObject({ cycleFloor: 0, usage: 100_000, watchdogArmed: false })
+    expect(pipeline.snapshot()).toMatchObject({ usage: 100_000, watchdogArmed: false })
+    pipeline.handleUsage(100_000)
+    expect(pipeline.snapshot().watchdogArmed).toBe(false)
     pipeline.handleUsage(150_000)
     expect(adapter.prompts()).toHaveLength(0)
     expect(pipeline.snapshot().watchdogArmed).toBe(true)
     pipeline.handleUsage(200_000)
     expect(adapter.prompts("write")).toHaveLength(1)
+  })
+
+  test("reattaching after compaction with low context does not re-fire", async () => {
+    const adapter = new FakeAdapter()
+    const pipeline = makePipeline(adapter)
+    pipeline.attachExistingSession(28_000)
+    pipeline.handleUsage(28_000)
+    expect(adapter.prompts()).toHaveLength(0)
+    expect(pipeline.snapshot()).toMatchObject({ phase: "idle", usage: 28_000, watchdogArmed: false })
   })
 })
 
@@ -367,8 +402,8 @@ describe("limit1 watchdog arming, firing and cancelling", () => {
     expect([...adapter.timers.values()][0]!.ms).toBe(WATCHDOG_INTERVAL_MS)
     expect(adapter.prompts()).toHaveLength(0)
 
-    adapter.usage = 140_000
-    adapter.runTimers() // onTick re-reads usage (async) -> below limit1 -> cancel
+    adapter.context = 140_000
+    adapter.runTimers() // onTick re-reads context (async) -> below limit1 -> cancel
     await flush()
     expect(pipeline.snapshot().watchdogArmed).toBe(false)
     expect(adapter.timers.size).toBe(0)
@@ -379,7 +414,7 @@ describe("limit1 watchdog arming, firing and cancelling", () => {
     const adapter = new FakeAdapter()
     const pipeline = makePipeline(adapter)
     pipeline.handleUsage(150_000)
-    adapter.usage = 200_000
+    adapter.context = 200_000
     adapter.runTimers()
     await flush()
     expect(adapter.prompts("write")).toHaveLength(1)
@@ -415,10 +450,10 @@ describe("failure handling and retries", () => {
     adapter.runTimers()
     await flush()
     expect(adapter.prompts("write")).toHaveLength(3)
-    // Third attempt rejected -> exhausted -> idle, floor at current usage, no timers
-    expect(pipeline.snapshot()).toMatchObject({ phase: "idle", cycleFloor: 200_000, watchdogArmed: false })
+    // Third attempt rejected -> exhausted -> idle, context kept, no timers
+    expect(pipeline.snapshot()).toMatchObject({ phase: "idle", usage: 200_000, watchdogArmed: false })
     expect(adapter.timers.size).toBe(0)
-    // Same usage does not retrigger immediately
+    // Same context does not retrigger immediately (watchdog stays in the pipeline zone)
     pipeline.handleUsage(200_000)
     expect(adapter.prompts("write")).toHaveLength(3)
   })
@@ -486,7 +521,7 @@ describe("failure handling and retries", () => {
     expect(adapter.compacts()).toHaveLength(2)
     pipeline.handleCompactionFailed("second failure") // phase compacting -> failure; attempts already 2 -> abort
     await flush()
-    expect(pipeline.snapshot()).toMatchObject({ phase: "idle", cycleFloor: 200_000, readingTurn: false })
+    expect(pipeline.snapshot()).toMatchObject({ phase: "idle", usage: 200_000, readingTurn: false })
     expect(adapter.prompts("read")).toHaveLength(0)
     expect(adapter.timers.size).toBe(0)
   })
@@ -541,7 +576,7 @@ describe("failure handling and retries", () => {
     const pipeline = makePipeline(adapter, {}, { maxAttempts: 3 })
     pipeline.handleUsage(200_000)
     pipeline.handleExecutionInterrupted()
-    expect(pipeline.snapshot()).toMatchObject({ phase: "idle", cycleFloor: 200_000, readingTurn: false })
+    expect(pipeline.snapshot()).toMatchObject({ phase: "idle", usage: 200_000, readingTurn: false })
     expect(adapter.timers.size).toBe(0)
     expect(adapter.prompts("write")).toHaveLength(1)
     pipeline.handleUsage(200_000)

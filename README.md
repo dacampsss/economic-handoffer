@@ -2,10 +2,12 @@
 
 OpenCode V2 server plugin that automates the token-economy handoff pipeline:
 
-1. watch cumulative token usage of a session;
-2. at the soft limit, arm a bounded watchdog; at the hard limit, inject a prompt
-   that asks the session to write or update its handoff file;
-3. compact the session;
+1. watch the current context-window usage of a session (the value OpenChamber
+   shows as **"Contexto"**: total tokens of the latest completed assistant
+   response, `input + output + reasoning + cache.read + cache.write`);
+2. at `limit1`, arm a bounded watchdog; at `limit2`, inject a prompt that asks
+   the session to write or update its handoff file;
+3. compact the session (which lowers the context);
 4. inject a short "read only the handoff file and continue" turn, optionally with
    the lowest reasoning level available for the model.
 
@@ -69,17 +71,17 @@ instead of failing the host.
 | Option | Type | Default | Effect |
 | --- | --- | --- | --- |
 | `noReasoningOnReading` | `boolean` | `false` | When true, the post-compaction reading turn runs with the lowest reasoning level the model exposes (see below). Restored automatically afterwards. Default is off because rereading a handoff is a correctness-sensitive step and not every provider accepts a per-request reasoning override. |
-| `limit1` | `number` | `150000` | Soft limit in cumulative `tokens.input + tokens.output` (cache reads/writes and reasoning tokens are reported separately and excluded). Arming the watchdog starts periodic rechecks. |
-| `limit2` | `number` | `200000` | Hard limit in the same cumulative metric. Crossing it starts the handoff pipeline. Must be `>= limit1` (otherwise `limit1` is clamped). |
-| `globalEnable` | `boolean` | `false` | When true, every project is eligible except `projectExclusions`. New sessions are enrolled from their creation event after the plugin starts with this value; sessions that already existed are attached lazily on their next usage update, without acting on the usage that triggered the attach. |
+| `limit1` | `number` | `150000` | Soft limit in context-window tokens (see "Context usage and thresholds" below). Reaching it arms the watchdog and starts periodic rechecks. |
+| `limit2` | `number` | `200000` | Hard limit in the same context metric. Reaching it starts the handoff pipeline. Must be `>= limit1` (otherwise `limit1` is clamped). |
+| `globalEnable` | `boolean` | `false` | When true, every project is eligible except `projectExclusions`. New sessions are enrolled from their creation event after the plugin starts with this value; sessions that already existed are attached lazily on their next usage update, reading their current context without acting on the update that triggered the attach. |
 | `projectExclusions` | `string[]` | `[]` | Projects never processed. Only effective when `globalEnable` is true. Entries may be a project id, a full directory path or a directory basename; matching is case-insensitive on Windows. |
 | `projects` | `string[]` | `[]` | Projects processed when `globalEnable` is false. Same matching rules as `projectExclusions`. Ignored when `globalEnable` is true. |
 | `incrementalHandoffs` | `boolean` | `true` | `true`: one handoff file per session, updated in place (newest state first). `false`: a new file per cycle (`...-r1.md`, `...-r2.md`, ...), never overwriting an existing round. |
 
 Gating is evaluated when a session is first seen: at creation for new sessions, and on the
-first usage update for sessions that already existed. Changing options later does not
-replay actions for sessions already enrolled or ignored; a plugin reload re-evaluates
-sessions that have not been attached yet.
+first usage update for sessions that already existed (which attaches them lazily at their
+current context). Changing options later does not replay actions for sessions already
+enrolled or ignored; a plugin reload re-evaluates sessions that have not been attached yet.
 
 ## How it works
 
@@ -87,11 +89,11 @@ sessions that have not been attached yet.
 
 ```text
 idle
-  | usage >= limit1            (limit1 watchdog armed, periodic recheck)
+  | context >= limit1         (limit1 watchdog armed, periodic recheck)
   v
-armed -- usage < limit1 --> cancelled
+armed -- context < limit1 --> cancelled
   |
-  | usage >= limit2
+  | context >= limit2
   v
 writing  -- prompt failed/retried --> backoff --> writing
   | handoff file verified fresh (or write retries exhausted)
@@ -102,13 +104,21 @@ compacting -- compact failed --> backoff --> compacting
 reading  (lowest reasoning if noReasoningOnReading)
   | idle hook
   v
-idle  (next thresholds = usage at completion + limit1 / + limit2)
+idle  (fresh context read after compaction; same fixed limit1/limit2)
 ```
 
-A session that already existed when the plugin was enabled (or restarted) enters through the
-`session.usage.updated` path instead: the first observed update only sets the baseline
-(`floor = max(0, usage - limit2 + 1)`), so the attach itself never prompts; the next growth
-is classified normally.
+Compaction lowers the context naturally, so the same `limit1`/`limit2` apply to every
+cycle. While the context remains in the pipeline zone (`>= limit2`) the watchdog never
+fires twice; it can only arm again after the context has dropped below `limit2` and
+rises to `limit1` again. A manual `/compact` lowers the context the same way and cancels
+an armed watchdog when it drops below `limit1`.
+
+A session that already existed when the plugin was enabled (or restarted) enters through
+the `session.usage.updated` path instead: the plugin reads its current context from the
+API and records it as the attach baseline. The attach itself never prompts, and duplicate
+updates with the same context value are ignored; any changed context is classified
+normally (already over `limit2` fires on the next changed growth; a compacted drop does
+not fire).
 
 - **Writing:** a queued prompt tagged with metadata
   `{ economicHandoff: { plugin: "economic-handoff", kind: "write", sessionID, cycle, handoffPath } }`
@@ -122,19 +132,35 @@ is classified normally.
   handoff path and continue. While this reading turn is active,
   `experimental.model.resolve` may lower the reasoning variant.
 - **Completion:** the idle hook ends the reading turn, restores normal reasoning
-  immediately (the override is per request), and raises the next cycle thresholds by the
-  usage measured at completion. This prevents an immediate retrigger while usage stays
-  above the previous limit.
+  immediately (the override is per request), reads the fresh post-compaction context
+  from the session and re-evaluates the fixed thresholds. Usage updates that arrive
+  while that measurement is pending are recorded but not evaluated, so a stale
+  pre-compaction value cannot arm or fire the watchdog.
 
-### Usage and thresholds
+### Context usage and thresholds
 
-Usage is `tokens.input + tokens.output` from `session.usage.updated` /
-`session.get`, clamped to non-negative finite numbers. The cycle floor is the usage at
-the completion of the previous cycle (or at an aborted cycle). Thresholds are
-`floor + limit1` and `floor + limit2`. For a lazily attached session the floor is placed
-just above the usage observed at attach, so the attach event itself is never acted on.
-Within a cycle, duplicate usage events and concurrent prompts cannot start a second
-pipeline.
+The metric is the current context-window usage that OpenChamber displays as
+**"Contexto"**: the total tokens of the last completed assistant response,
+`input + output + reasoning + cache.read + cache.write` (the same as
+`TokenUsage.total`), clamped to non-negative finite numbers. It grows as the
+conversation fills and drops when the session is compacted, by this pipeline or by
+a manual `/compact`.
+
+- The plugin reads it from `session.context({ sessionID })`, scanning the session
+  messages from the end: the first assistant message's token total is the context;
+  a `compaction` message with no later assistant message resets the context to `0`
+  until the next assistant reply (matching OpenChamber's "compacted" display).
+  Missing/failed reads return `undefined` and are ignored.
+- `session.usage.updated` is only the refresh trigger. Its `tokens` payload is
+  cumulative session usage, not context-window usage, so it is never fed directly
+  into the watchdog; each event triggers an async context read, and stale reads
+  from an older event are discarded by a per-session sequence guard.
+- On reload/restart, already-existing sessions are re-attached from their next usage
+  update at their currently read context, so a session that just completed a cycle
+  and was compacted no longer re-fires early.
+- Thresholds are absolute: `warnAt = limit1`, `compactAt = limit2`, with no
+  cumulative cycle floor. Within a cycle, duplicate usage events and concurrent
+  prompts cannot start a second pipeline.
 
 ### Gating and lazy attach
 
@@ -148,13 +174,13 @@ pipeline.
   enrolled). In projects mode the activation time is the plugin start.
 - **Existing sessions** (created before activation, or before a plugin restart) are
   attached lazily on their next `session.usage.updated`. The plugin reads the session,
-  checks ownership/project gating and skips child/subagent sessions. Attaching records the
-  observed usage as the cycle baseline and **never acts on the event that triggered the
-  attach**: the cycle floor is placed just above the observed usage, so only later growth
-  can arm the watchdog or start a handoff. This avoids a prompt storm when enabling the
-  plugin, and it still preserves the cumulative ceiling: a session already above the hard
-  limit is handed off as soon as it grows after the attach, instead of waiting for another
-  full budget.
+  checks ownership/project gating and skips child/subagent sessions, then reads the
+  current context from `session.context`. Attaching records that context as the
+  baseline and **never acts on the update that triggered the attach**: duplicate updates
+  with the same value are ignored, and any changed context is classified normally. This
+  avoids a prompt storm when enabling or reloading the plugin while still handing off a
+  session that is already over the hard limit as soon as its context changes (a drop
+  from manual compaction does not fire).
 - A session that is never used again is never attached and never prompted.
 - Child/subagent sessions (any session with a `parentID`) are skipped, as are sessions
   owned by another project directory.
@@ -200,17 +226,19 @@ The override is scoped to the post-compaction reading turn only:
   for it. Tagged plugin prompts are left untouched.
 - A cancelled injected inbox item causes the current step to be retried.
 - `session.execution.failed` retries the current step; `session.execution.interrupted`
-  (user stop) aborts the cycle immediately and re-arms from current usage.
+  (user stop) aborts the cycle immediately; the watchdog stays quiet while the context
+  remains in the pipeline zone, so the same context does not re-trigger it.
 - Session deletion or plugin disposal cancels timers and watchdog.
 - Each cycle uses one handoff path and one write prompt; duplicate triggers are ignored.
 - In-flight per-session pipeline state is not persisted across a plugin restart; only
   the global-enable timestamp is persisted. A restart therefore does not resume a
   half-finished cycle, but sessions that existed before the restart are re-attached lazily
-  on their next usage update with the observed usage as baseline.
-- A lazily attached session is evaluated from the first usage update after the attach.
-  The attach event only establishes the baseline; if the session is already over the hard
-  limit, the next growth triggers the handoff. This one-update grace is intentional to
-  avoid prompting every older session at once when the plugin is enabled.
+  on their next usage update with the currently read context as baseline.
+- A lazily attached session ignores duplicate updates at its attached baseline and is
+  evaluated from the first update that changes the context. If the session is already over
+  the hard limit, the next changed growth triggers the handoff; a drop (for example from a
+  manual `/compact`) does not fire. This grace is intentional to avoid prompting older
+  sessions at once when the plugin is enabled or reloaded.
 - A session that is already ignored (excluded project, child session or deleted) is not
   reconsidered until the plugin reloads with new options.
 
@@ -227,14 +255,16 @@ The suite covers:
 - option defaults, normalization and inert configuration;
 - the project gating matrix, creation windows, lazy attach of existing sessions,
   exclusions and the persisted global enable window;
-- usage totals, watchdog arming/firing/cancelling and cycle-relative thresholds;
+- context totals (`input + output + reasoning + cache.read + cache.write`), compaction
+  reset, watchdog arming/firing/cancelling/re-arming and fixed absolute thresholds;
 - pipeline order, idempotency, retries, failure/interruption handling and incremental vs
   non-incremental paths;
 - handoff filename outside the repo, ownership header and read/write instructions;
 - reasoning variant selection, per-request scope, restoration and the provider-effort
   fallback;
-- plugin integration with a fake event stream and fake session APIs (inert mode,
-  gating, full write -> compact -> read, prompt queueing, cleanup).
+- plugin integration with a fake event stream and fake `session.context` API (inert mode,
+  gating, lazy attach/reload regressions, compaction reset, cumulative payload ignored,
+  full write -> compact -> read, prompt queueing, cleanup).
 
 The integration test creates and removes a real handoff file under
 `~/.opencode/handoff/`; it does not contact a live OpenCode service.
@@ -252,9 +282,12 @@ The integration test creates and removes a real handoff file under
   verifies file existence and freshness, not content completeness.
 - There is no manual command to start a handoff; the pipeline is automatic. If the
   plugin restarts mid-cycle, the cycle is not resumed; the session is re-attached lazily
-  on its next usage update.
+  on its next usage update at its current context.
 - A session that never emits another usage update after activation is never attached and
   is not handed off.
+- The trigger depends on `session.context` returning the session's flat message list with
+  assistant token counts; if the host API is unavailable or a read fails, the signal is
+  ignored until a later update succeeds.
 - Child/subagent sessions are intentionally skipped.
 - Only one handoff file is writable per session (incremental mode); concurrent external
   writers are not coordinated.
@@ -263,9 +296,9 @@ The integration test creates and removes a real handoff file under
 
 | Path | Purpose |
 | --- | --- |
-| `src/index.ts` | Plugin definition, event subscription, hooks and runtime adapter. |
+| `src/index.ts` | Plugin definition, event subscription, context read, hooks and runtime adapter. |
 | `src/state.ts` | Pure per-session pipeline state machine and adapter interface. |
-| `src/usage.ts` | Usage accounting, thresholds and limit watchdog. |
+| `src/usage.ts` | Context-window usage accounting, thresholds and limit watchdog. |
 | `src/gating.ts` | Project matching, enrollment registry, ownership and global-enable window. |
 | `src/handoff.ts` | Handoff paths, ownership header, write/read instructions and prompt tags. |
 | `src/reasoning.ts` | Lowest-variant selection and provider effort fallback. |

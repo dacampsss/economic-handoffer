@@ -1,8 +1,11 @@
 /**
- * Token accounting and limit watchdog.
+ * Context-window accounting and limit watchdog.
  *
- * The token ceiling is cumulative `tokens.input + tokens.output` (cache reads
- * and writes are reported separately and do not replace the ceiling).
+ * The metric is the context current usage that OpenChamber displays as
+ * "Contexto": the total tokens of the last completed assistant response
+ * (`input + output + reasoning + cache.read + cache.write`, the same value as
+ * `TokenUsage.total`). It grows as the conversation fills and drops when the
+ * session is compacted, whether by this pipeline or manually.
  */
 import type { EconomicHandoffOptions } from "./options.ts"
 
@@ -18,11 +21,18 @@ export interface UsageSnapshot extends TokenUsage {
   output: number
 }
 
-/** Cumulative input + output tokens, clamped to non-negative finite numbers. */
-export function totalUsage(tokens: TokenUsage | undefined | null): number {
+/**
+ * Context-window tokens of one response: input + output + reasoning + cache
+ * read + cache write, clamped to non-negative finite numbers. Matches the
+ * value OpenChamber shows as "Contexto" for the latest assistant message.
+ */
+export function contextUsage(tokens: TokenUsage | undefined | null): number {
   const input = Number.isFinite(tokens?.input) ? Math.max(0, tokens!.input!) : 0
   const output = Number.isFinite(tokens?.output) ? Math.max(0, tokens!.output!) : 0
-  return input + output
+  const reasoning = Number.isFinite(tokens?.reasoning) ? Math.max(0, tokens!.reasoning!) : 0
+  const cacheRead = Number.isFinite(tokens?.cache?.read) ? Math.max(0, tokens!.cache!.read!) : 0
+  const cacheWrite = Number.isFinite(tokens?.cache?.write) ? Math.max(0, tokens!.cache!.write!) : 0
+  return input + output + reasoning + cacheRead + cacheWrite
 }
 
 export function snapshotUsage(tokens: TokenUsage | undefined | null): UsageSnapshot {
@@ -37,19 +47,19 @@ export function snapshotUsage(tokens: TokenUsage | undefined | null): UsageSnaps
 export type LimitZone = "below" | "watchdog" | "pipeline"
 
 export interface Thresholds {
-  /** Absolute usage at which the watchdog arms. */
+  /** Context usage at which the watchdog arms. */
   warnAt: number
-  /** Absolute usage at which the pipeline fires. */
+  /** Context usage at which the pipeline fires. */
   compactAt: number
 }
 
 /**
- * Thresholds for the current cycle. After a successful cycle the next cycle is
- * measured relative to the usage at completion, so cumulative usage crossing
- * the limits again later arms/fires a new cycle instead of re-firing forever.
+ * Absolute context thresholds. Compaction lowers the context naturally, so the
+ * same limit1/limit2 apply after every cycle without a cumulative floor; the
+ * watchdog state machine only re-fires after usage has left the pipeline zone.
  */
-export function cycleThresholds(options: EconomicHandoffOptions, cycleFloor = 0): Thresholds {
-  return { warnAt: cycleFloor + options.limit1, compactAt: cycleFloor + options.limit2 }
+export function cycleThresholds(options: EconomicHandoffOptions): Thresholds {
+  return { warnAt: options.limit1, compactAt: options.limit2 }
 }
 
 export function classifyUsage(usage: number, thresholds: Thresholds): LimitZone {
@@ -114,7 +124,7 @@ export interface WatchdogTimerApi {
 
 export interface WatchdogCallbacks {
   onArm?(info: { usage: number; warnAt: number; compactAt: number; nextCheckAt: number }): void
-  /** Periodic re-check while armed; the host should re-read usage and call update(). */
+  /** Periodic re-check while armed; the host should re-read context and call update(). */
   onTick?(): void
   onFire(info: { usage: number }): void
   onCancel?(info: { reason: string }): void

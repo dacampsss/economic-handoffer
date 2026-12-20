@@ -9,9 +9,9 @@
 export interface EconomicHandoffOptions {
   /** Use the lowest possible reasoning for the post-compaction reading turn. */
   noReasoningOnReading: boolean
-  /** Soft limit (cumulative input + output tokens) at which the watchdog is armed. */
+  /** Soft context-window limit at which the watchdog is armed. */
   limit1: number
-  /** Hard limit (cumulative input + output tokens) at which the handoff pipeline runs. */
+  /** Hard context-window limit at which the handoff pipeline runs. */
   limit2: number
   /** When true the plugin applies to every project except `projectExclusions`. */
   globalEnable: boolean
