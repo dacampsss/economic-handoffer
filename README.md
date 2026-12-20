@@ -271,3 +271,9 @@ The integration test creates and removes a real handoff file under
 | `src/reasoning.ts` | Lowest-variant selection and provider effort fallback. |
 | `src/options.ts` | Option schema, defaults, normalization and inert detection. |
 | `test/*.test.ts` | Deterministic unit and integration tests. |
+| `LICENSE` | GNU Lesser General Public License v3.0 only (LGPL-3.0-only). |
+
+## License
+
+This project is licensed under the GNU Lesser General Public License v3.0 only
+(`LGPL-3.0-only`). See [LICENSE](LICENSE) for the full license text.

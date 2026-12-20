@@ -2,13 +2,15 @@
   "name": "opencode-economic-handoffer",
   "version": "0.1.0-alpha2",
   "description": "Economic Handoffer: OpenCode V2 plugin that automates the token-economy handoff pipeline (usage check, handoff file, compaction, reread).",
+  "license": "LGPL-3.0-only",
   "type": "module",
   "exports": {
     ".": "./src/index.ts"
   },
   "files": [
     "src",
-    "README.md"
+    "README.md",
+    "LICENSE"
   ],
   "scripts": {
     "test": "bun test",
