@@ -19,7 +19,6 @@ with the npm package name:
 ```json
 {
   "plugins": [
-    "C:\\Users\\<user>\\.config\\openchamber\\plugins\\openchamber",
     {
       "package": "opencode-economic-handoffer",
       "options": {
