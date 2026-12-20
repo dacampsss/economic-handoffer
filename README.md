@@ -16,7 +16,7 @@ The handoff file lives outside every repository, under
 ownership header, so a compacted session (or a different process) can resume from it
 without rereading the repository.
 
-**Status:** `0.1.0-alpha3` (early alpha). Unit and integration tests are deterministic and
+**Status:** `0.1.0-rc1` (release candidate). Unit and integration tests are deterministic and
 run without OpenCode; live end-to-end behavior in a real OpenCode service is documented
 as unverified where noted below.
 
