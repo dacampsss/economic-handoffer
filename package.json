@@ -1,0 +1,24 @@
+{
+  "name": "opencode-economic-handoffer",
+  "version": "0.1.0-alpha1",
+  "description": "Economic Handoffer: OpenCode V2 plugin that automates the token-economy handoff pipeline (usage check, handoff file, compaction, reread).",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "files": [
+    "src",
+    "README.md"
+  ],
+  "scripts": {
+    "test": "bun test",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@opencode/plugin": "2.5.1"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.3.0",
+    "typescript": "^5.9.0"
+  }
+}
