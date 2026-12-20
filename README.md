@@ -294,6 +294,13 @@ The integration test creates and removes a real handoff file under
 | `test/*.test.ts` | Deterministic unit and integration tests. |
 | `LICENSE` | GNU Lesser General Public License v3.0 only (LGPL-3.0-only). |
 
+## AI disclosure
+
+This project is tested by, and its development is guided by, a human. The
+coding and documentation process, however, is extensively carried out with
+agentic AI, primarily models such as DeepSeek V4.1 Flash, GPT 6.1 Terra and
+GPT 6 Luna.
+
 ## License
 
 This project is licensed under the GNU Lesser General Public License v3.0 only
