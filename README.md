@@ -10,8 +10,8 @@ Economic Handoffer is a simple plugin that, using OpenCode events, automates a t
 ## Install and configure
 
 The plugin is published on npm as `opencode-economic-handoffer` (current
-release candidate: `0.1.0-rc4`, available under the `rc` and `latest`
-dist-tags). Register it in the global OpenCode config
+release candidate: `0.1.0-rc6`, available under the `latest`
+dist-tag). Register it in the global OpenCode config
 (`~/.config/opencode/opencode.json` on Windows:
 `%USERPROFILE%\.config\opencode\opencode.json`) using the object plugin form
 with the npm package name:
@@ -25,7 +25,7 @@ with the npm package name:
         "noReasoningOnReading": false,
         "limit1": 150000,
         "limit2": 200000,
-        "globalEnable": false,
+        "globalEnable": true,
         "projectExclusions": [],
         "projects": [],
         "incrementalHandoffs": true
@@ -42,9 +42,10 @@ Keep every other top-level field (for example `compaction` and `websearch`) and 
 existing `openchamber` plugin string. OpenCode reloads configuration live; no service
 restart is required and the plugin never restarts or kills OpenCode/OpenChamber.
 
-With the defaults above the plugin is **completely inert**: `globalEnable` is false and
-`projects` is empty, so it registers no event subscription, no hook and no timer, and it
-clears any stale global-enable marker.
+With the defaults above the plugin is **active for every project**: `globalEnable` is
+true and `projectExclusions` is empty. To keep it **completely inert**, set
+`globalEnable` to `false` and leave `projects` empty: it then registers no event
+subscription, no hook and no timer, and it clears any stale global-enable marker.
 
 ## Options
 
@@ -56,7 +57,7 @@ instead of failing the host.
 | `noReasoningOnReading` | `boolean` | `false` | When true, the post-compaction reading turn runs with the lowest reasoning level the model exposes (see below). Restored automatically afterwards. Default is off because rereading a handoff is a correctness-sensitive step and not every provider accepts a per-request reasoning override. |
 | `limit1` | `number` | `150000` | Soft limit in context-window tokens (see "Context usage and thresholds" below). Reaching it arms the watchdog and starts periodic rechecks. |
 | `limit2` | `number` | `200000` | Hard limit in the same context metric. Reaching it starts the handoff pipeline. Must be `>= limit1` (otherwise `limit1` is clamped). |
-| `globalEnable` | `boolean` | `false` | When true, every project is eligible except `projectExclusions`. New sessions are enrolled from their creation event after the plugin starts with this value; sessions that already existed are attached lazily on their next usage update, reading their current context without acting on the update that triggered the attach. |
+| `globalEnable` | `boolean` | `true` | When true (default), every project is eligible except `projectExclusions`. Set it to `false` to process only the projects listed in `projects`. New sessions are enrolled from their creation event after the plugin starts with this value; sessions that already existed are attached lazily on their next usage update, reading their current context without acting on the update that triggered the attach. |
 | `projectExclusions` | `string[]` | `[]` | Projects never processed. Only effective when `globalEnable` is true. Entries may be a project id, a full directory path or a directory basename; matching is case-insensitive on Windows. |
 | `projects` | `string[]` | `[]` | Projects processed when `globalEnable` is false. Same matching rules as `projectExclusions`. Ignored when `globalEnable` is true. |
 | `incrementalHandoffs` | `boolean` | `true` | `true`: one handoff file per session, updated in place (newest state first). `false`: a new file per cycle (`...-r1.md`, `...-r2.md`, ...), never overwriting an existing round. |
@@ -149,7 +150,7 @@ a manual `/compact`.
 
 - `globalEnable: false` -> only sessions whose project matches `projects` are eligible;
   `projectExclusions` is ignored.
-- `globalEnable: true` -> all projects except `projectExclusions`.
+- `globalEnable: true` (default) -> all projects except `projectExclusions`.
 - **New sessions** created after activation are enrolled immediately from their
   `session.created` event. In global mode the enabling timestamp is persisted in plugin
   storage under `economic-handoff.global-enable-state` and reused across restarts; the

@@ -229,8 +229,8 @@ afterEach(async () => {
 })
 
 describe("plugin inert when disabled", () => {
-  test("default options register no hooks, subscriptions or prompts", async () => {
-    const fake = createFakeCtx({ pluginOptions: {} })
+  test("disabled configuration registers no hooks, subscriptions or prompts", async () => {
+    const fake = createFakeCtx({ pluginOptions: { globalEnable: false } })
     const fake2 = createFakeCtx({ pluginOptions: { globalEnable: false, projects: [], projectExclusions: ["demo"] } })
     const cleanup = await setup(fake.ctx)
     const cleanup2 = await setup(fake2.ctx)
@@ -252,7 +252,7 @@ describe("plugin inert when disabled", () => {
 describe("gating, lazy attach and creation windows", () => {
   test("projects mode enrolls new sessions at creation and lazily attaches existing ones", async () => {
     const fake = createFakeCtx({
-      pluginOptions: { projects: ["demo"], incrementalHandoffs: true },
+      pluginOptions: { globalEnable: false, projects: ["demo"], incrementalHandoffs: true },
       sessions: { ses_other_proj: { projectID: "proj_other", location: { directory: "C:\\repo\\other" } } },
     })
     const cleanup = await setup(fake.ctx)
@@ -342,7 +342,7 @@ describe("gating, lazy attach and creation windows", () => {
   })
 
   test("fresh instance attaching an already-over-limit session fires only on changed growth", async () => {
-    const fake = createFakeCtx({ pluginOptions: { projects: ["demo"] } })
+    const fake = createFakeCtx({ pluginOptions: { globalEnable: false, projects: ["demo"] } })
     const cleanup = await setup(fake.ctx)
     cleanups.push(cleanup)
 
@@ -360,7 +360,7 @@ describe("gating, lazy attach and creation windows", () => {
   })
 
   test("fresh instance reload after compaction with low context does not re-fire", async () => {
-    const fake = createFakeCtx({ pluginOptions: { projects: ["demo"] } })
+    const fake = createFakeCtx({ pluginOptions: { globalEnable: false, projects: ["demo"] } })
     const cleanup = await setup(fake.ctx)
     cleanups.push(cleanup)
 
@@ -373,7 +373,7 @@ describe("gating, lazy attach and creation windows", () => {
   })
 
   test("usage.updated cumulative payload is ignored; context comes from session.context", async () => {
-    const fake = createFakeCtx({ pluginOptions: { projects: ["demo"] } })
+    const fake = createFakeCtx({ pluginOptions: { globalEnable: false, projects: ["demo"] } })
     const cleanup = await setup(fake.ctx)
     cleanups.push(cleanup)
 
@@ -386,7 +386,7 @@ describe("gating, lazy attach and creation windows", () => {
   })
 
   test("compaction message resets context until the next assistant reply", async () => {
-    const fake = createFakeCtx({ pluginOptions: { projects: ["demo"] } })
+    const fake = createFakeCtx({ pluginOptions: { globalEnable: false, projects: ["demo"] } })
     const cleanup = await setup(fake.ctx)
     cleanups.push(cleanup)
     fake.stream!.push(createdEvent())

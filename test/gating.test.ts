@@ -14,8 +14,12 @@ import {
 
 const winProject = { id: "proj_abc", directory: "C:\\Users\\example\\git\\economic-handoffer", canonical: "C:/Users/example/git/economic-handoffer" }
 
+/**
+ * Gating matrix baseline: tests start from projects mode (`globalEnable: false`)
+ * and pass `globalEnable: true` explicitly where global mode is under test.
+ */
 function opts(overrides: Partial<EconomicHandoffOptions>): EconomicHandoffOptions {
-  return { ...DEFAULT_OPTIONS, ...overrides }
+  return { ...DEFAULT_OPTIONS, globalEnable: false, ...overrides }
 }
 
 describe("gating matrix", () => {

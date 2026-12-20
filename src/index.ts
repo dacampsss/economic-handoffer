@@ -8,8 +8,9 @@
  *   pipeline: tagged handoff write prompt -> compaction -> tagged read prompt
  *   reading turn (optional): lowest reasoning via per-request model resolve
  *
- * The plugin is completely inert when `globalEnable` is false and `projects`
- * is empty (the defaults). New sessions are enrolled from their creation event;
+ * By default `globalEnable` is true, so every project is eligible. The plugin is
+ * completely inert only when `globalEnable` is false and `projects` is empty.
+ * New sessions are enrolled from their creation event;
  * sessions that already existed are attached lazily on their next usage update,
  * reading their current context without acting on the history that triggered
  * the attach.

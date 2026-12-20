@@ -9,7 +9,7 @@ describe("options defaults", () => {
       noReasoningOnReading: false,
       limit1: 150000,
       limit2: 200000,
-      globalEnable: false,
+      globalEnable: true,
       projectExclusions: [],
       projects: [],
       incrementalHandoffs: true,
@@ -17,9 +17,10 @@ describe("options defaults", () => {
     expect(options).toEqual(DEFAULT_OPTIONS)
   })
 
-  test("defaults are inert (globalEnable false, empty projects)", () => {
+  test("defaults are active (globalEnable true, empty projects)", () => {
     const { options } = normalizeOptions({})
-    expect(isInertConfiguration(options)).toBe(true)
+    expect(options.globalEnable).toBe(true)
+    expect(isInertConfiguration(options)).toBe(false)
   })
 
   test("invalid option values fall back to defaults with warnings", () => {
@@ -66,8 +67,8 @@ describe("options defaults", () => {
   })
 
   test("isInertConfiguration only true when global is false and projects is empty", () => {
-    expect(isInertConfiguration({ ...DEFAULT_OPTIONS })).toBe(true)
-    expect(isInertConfiguration({ ...DEFAULT_OPTIONS, projects: ["a"] })).toBe(false)
-    expect(isInertConfiguration({ ...DEFAULT_OPTIONS, globalEnable: true })).toBe(false)
+    expect(isInertConfiguration({ ...DEFAULT_OPTIONS })).toBe(false)
+    expect(isInertConfiguration({ ...DEFAULT_OPTIONS, globalEnable: false })).toBe(true)
+    expect(isInertConfiguration({ ...DEFAULT_OPTIONS, globalEnable: false, projects: ["a"] })).toBe(false)
   })
 })

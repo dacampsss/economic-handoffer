@@ -27,7 +27,7 @@ export const DEFAULT_OPTIONS: Readonly<EconomicHandoffOptions> = Object.freeze({
   noReasoningOnReading: false,
   limit1: 150_000,
   limit2: 200_000,
-  globalEnable: false,
+  globalEnable: true,
   projectExclusions: [],
   projects: [],
   incrementalHandoffs: true,
