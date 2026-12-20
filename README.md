@@ -1,28 +1,6 @@
 # Economic Handoffer
 
-OpenCode V2 server plugin that automates the token-economy handoff pipeline:
-
-1. watch the current context-window usage of a session (the value OpenChamber
-   shows as **"Contexto"**: total tokens of the latest completed assistant
-   response, `input + output + reasoning + cache.read + cache.write`);
-2. at `limit1`, arm a bounded watchdog; at `limit2`, inject a prompt that asks
-   the session to write or update its handoff file;
-3. compact the session (which lowers the context);
-4. inject a short "read only the handoff file and continue" turn, optionally with
-   the lowest reasoning level available for the model.
-
-The handoff file lives outside every repository, under
-`<home>/.opencode/handoff/`, and carries the OpenCode session id in its name plus an
-ownership header, so a compacted session (or a different process) can resume from it
-without rereading the repository.
-
-**Status:** `0.1.0-rc1` (release candidate). Unit and integration tests are deterministic and
-run without OpenCode; live end-to-end behavior in a real OpenCode service is documented
-as unverified where noted below.
-
-- Package: `opencode-economic-handoffer`
-- Plugin id: `economic-handoff`
-- Entry point: `src/index.ts`
+Economic Handoffer is a simple plugin that, using OpenCode events, automates a typical workflow pipeline with AI agents: session pause -> handoff -> compression -> re-reading the handoff -> (repeat). By default (configurable), handoffs are generated using the same model as the session and with the same level of reasoning. Each session has a specific handoff file linked to its ID—which prevents any “race conditions” between workflows—stored in `<home>/.opencode/handoff/`. The default configuration values have been tested and are considered by the creator to be reasonable standards, given the common performance degradation in LLM models as context size increases.
 
 ## Requirements
 
