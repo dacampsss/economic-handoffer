@@ -21,6 +21,12 @@ export interface EconomicHandoffOptions {
   projects: string[]
   /** Update one handoff file per session in place instead of creating a new one per round. */
   incrementalHandoffs: boolean
+  /** Allow pipelines in agent-created subagent sessions. */
+  runOnSubagents: boolean
+  /** Allow pipelines in child sessions using the built-in build/plan agents. */
+  runOnChild: boolean
+  /** Deliver pipeline prompts with steer priority instead of queueing them. */
+  eagerMode: boolean
 }
 
 export const DEFAULT_OPTIONS: Readonly<EconomicHandoffOptions> = Object.freeze({
@@ -31,6 +37,9 @@ export const DEFAULT_OPTIONS: Readonly<EconomicHandoffOptions> = Object.freeze({
   projectExclusions: [],
   projects: [],
   incrementalHandoffs: true,
+  runOnSubagents: false,
+  runOnChild: true,
+  eagerMode: false,
 })
 
 export interface NormalizedOptions {
@@ -77,6 +86,9 @@ export function normalizeOptions(raw: Readonly<Record<string, unknown>> | undefi
     projectExclusions: asStringList(input.projectExclusions, "projectExclusions", warnings),
     projects: asStringList(input.projects, "projects", warnings),
     incrementalHandoffs: asBoolean(input.incrementalHandoffs, DEFAULT_OPTIONS.incrementalHandoffs, "incrementalHandoffs", warnings),
+    runOnSubagents: asBoolean(input.runOnSubagents, DEFAULT_OPTIONS.runOnSubagents, "runOnSubagents", warnings),
+    runOnChild: asBoolean(input.runOnChild, DEFAULT_OPTIONS.runOnChild, "runOnChild", warnings),
+    eagerMode: asBoolean(input.eagerMode, DEFAULT_OPTIONS.eagerMode, "eagerMode", warnings),
   }
   return { options, warnings }
 }

@@ -171,6 +171,7 @@ export interface EnrollInput {
   registry: SessionRegistry
   sessionID: string
   parentID?: string
+  agent?: string
   /** Session creation time (ms). When provided with `activatedAt`, old sessions are rejected even if their created event is replayed. */
   createdAt?: number
   /** Plugin activation time (ms) in explicit-project mode, or `enabledSince` in global mode. */
@@ -187,9 +188,7 @@ export function shouldEnrollNewSession(input: EnrollInput | EconomicHandoffOptio
     : (input as EnrollInput)
   const { options } = args
   if (!isProjectEnabled(options, args.project)) return false
-  // Child/subagent sessions are not enrolled: their parent owns the handoff
-  // and running compaction on children would race with the parent pipeline.
-  if (args.parentID) return false
+  if (!shouldRunOnSession(options, args.parentID, args.agent)) return false
   if (options.globalEnable) {
     if (args.enabledSince !== undefined || args.createdAt !== undefined) {
       if (!isSessionCreatedWithinWindow(options, args.enabledSince, args.createdAt)) return false
@@ -204,6 +203,14 @@ export interface AttachInput {
   options: EconomicHandoffOptions
   project: ProjectRef
   parentID?: string
+  agent?: string
+}
+
+/** Built-in build/plan child sessions are distinct from tool-spawned subagents. */
+export function shouldRunOnSession(options: EconomicHandoffOptions, parentID?: string, agent?: string): boolean {
+  if (!parentID) return true
+  if (agent === "build" || agent === "plan") return options.runOnChild
+  return options.runOnSubagents
 }
 
 /**
@@ -215,6 +222,6 @@ export interface AttachInput {
  * happens when the plugin is enabled.
  */
 export function shouldAttachExistingSession(input: AttachInput): boolean {
-  if (input.parentID) return false
+  if (!shouldRunOnSession(input.options, input.parentID, input.agent)) return false
   return isProjectEnabled(input.options, input.project)
 }

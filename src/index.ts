@@ -64,6 +64,7 @@ interface RuntimeEntry {
 interface SessionInfoLike {
   id?: string
   parentID?: string
+  agent?: string
   projectID?: string
   title?: string
   location?: { directory?: string }
@@ -265,7 +266,7 @@ export default Plugin.define({
           projectID: info.projectID,
           locationDirectory: info.location?.directory,
         })
-        if (!owned || !shouldAttachExistingSession({ options, project, parentID: info.parentID })) {
+        if (!owned || !shouldAttachExistingSession({ options, project, parentID: info.parentID, agent: info.agent })) {
           ignoredSessions.add(sessionID)
           return
         }
@@ -318,6 +319,7 @@ export default Plugin.define({
           registry,
           sessionID,
           parentID: typeof data.parentID === "string" ? data.parentID : undefined,
+          agent: typeof data.agent === "string" ? data.agent : undefined,
           createdAt,
           activatedAt,
           enabledSince,

@@ -32,7 +32,10 @@ with the npm package name:
         "globalEnable": true,
         "projectExclusions": [],
         "projects": [],
-        "incrementalHandoffs": true
+        "incrementalHandoffs": true,
+        "runOnSubagents": false,
+        "runOnChild": true,
+        "eagerMode": false
       }
     }
   ]
@@ -65,6 +68,9 @@ instead of failing the host.
 | `projectExclusions` | `string[]` | `[]` | Projects never processed. Only effective when `globalEnable` is true. Entries may be a project id, a full directory path or a directory basename; matching is case-insensitive on Windows. |
 | `projects` | `string[]` | `[]` | Projects processed when `globalEnable` is false. Same matching rules as `projectExclusions`. Ignored when `globalEnable` is true. |
 | `incrementalHandoffs` | `boolean` | `true` | `true`: one handoff file per session, updated in place (newest state first). `false`: a new file per cycle (`...-r1.md`, `...-r2.md`, ...), never overwriting an existing round. |
+| `runOnSubagents` | `boolean` | `false` | Allow pipelines in subagent sessions. Disabled by default to avoid concurrent compaction and context loss. |
+| `runOnChild` | `boolean` | `true` | Allow pipelines in child sessions using the built-in `build` or `plan` agent. |
+| `eagerMode` | `boolean` | `false` | Use `delivery: "steer"` for pipeline prompts and compaction instead of `"queue"`. This strict mode can interrupt the normal workflow and compact earlier. |
 
 Gating is evaluated when a session is first seen: at creation for new sessions, and on the
 first usage update for sessions that already existed (which attaches them lazily at their

@@ -83,7 +83,7 @@ describe("creation enrollment and lazy attach", () => {
     expect(registry.has("ses_old")).toBe(false)
   })
 
-  test("lazy attach follows project gating and skips child sessions", () => {
+  test("lazy attach follows project and child-session gating", () => {
     expect(shouldAttachExistingSession({ options: opts({ projects: ["economic-handoffer"] }), project: winProject })).toBe(true)
     expect(shouldAttachExistingSession({ options: opts({ projects: ["other"] }), project: winProject })).toBe(false)
     expect(
@@ -93,13 +93,18 @@ describe("creation enrollment and lazy attach", () => {
       }),
     ).toBe(false)
     expect(shouldAttachExistingSession({ options: opts({ globalEnable: true }), project: winProject })).toBe(true)
-    expect(
-      shouldAttachExistingSession({
-        options: opts({ projects: ["economic-handoffer"] }),
-        project: winProject,
-        parentID: "ses_parent",
-      }),
-    ).toBe(false)
+    expect(shouldAttachExistingSession({
+      options: opts({ projects: ["economic-handoffer"] }), project: winProject,
+      parentID: "ses_parent", agent: "build",
+    })).toBe(true)
+    expect(shouldAttachExistingSession({
+      options: opts({ projects: ["economic-handoffer"] }), project: winProject,
+      parentID: "ses_parent", agent: "researcher",
+    })).toBe(false)
+    expect(shouldAttachExistingSession({
+      options: opts({ projects: ["economic-handoffer"], runOnSubagents: true }), project: winProject,
+      parentID: "ses_parent", agent: "researcher",
+    })).toBe(true)
   })
 
   test("duplicate created events do not enroll twice", () => {
@@ -109,15 +114,16 @@ describe("creation enrollment and lazy attach", () => {
     expect(shouldEnrollNewSession(options, winProject, registry, "ses_1")).toBe(false)
   })
 
-  test("disabled projects and child sessions are not enrolled", () => {
+  test("disabled projects and disallowed child sessions are not enrolled", () => {
     const registry = new SessionRegistry()
     const disabled = opts({ projects: ["other"] })
     expect(shouldEnrollNewSession(disabled, winProject, registry, "ses_2")).toBe(false)
     expect(registry.has("ses_2")).toBe(false)
 
     const enabled = opts({ globalEnable: true })
-    expect(shouldEnrollNewSession(enabled, winProject, registry, "ses_3", "ses_parent")).toBe(false)
+    expect(shouldEnrollNewSession({ options: enabled, project: winProject, registry, sessionID: "ses_3", parentID: "ses_parent", agent: "researcher" })).toBe(false)
     expect(registry.has("ses_3")).toBe(false)
+    expect(shouldEnrollNewSession({ options: enabled, project: winProject, registry, sessionID: "ses_child", parentID: "ses_parent", agent: "build" })).toBe(true)
     expect(shouldEnrollNewSession(enabled, winProject, registry, "ses_parent")).toBe(true)
   })
 

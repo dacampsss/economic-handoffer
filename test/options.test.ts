@@ -13,6 +13,9 @@ describe("options defaults", () => {
       projectExclusions: [],
       projects: [],
       incrementalHandoffs: true,
+      runOnSubagents: false,
+      runOnChild: true,
+      eagerMode: false,
     })
     expect(options).toEqual(DEFAULT_OPTIONS)
   })
@@ -32,9 +35,12 @@ describe("options defaults", () => {
       projects: "repo",
       projectExclusions: [1, 2],
       incrementalHandoffs: null,
+      runOnSubagents: "yes",
+      runOnChild: null,
+      eagerMode: 1,
     })
     expect(options).toEqual(DEFAULT_OPTIONS)
-    expect(warnings.length).toBe(7)
+    expect(warnings.length).toBe(10)
   })
 
   test("limit1 above limit2 is clamped to limit2", () => {
@@ -53,6 +59,9 @@ describe("options defaults", () => {
       projects: [" app ", "app", "other"],
       projectExclusions: ["secret"],
       incrementalHandoffs: false,
+      runOnSubagents: true,
+      runOnChild: false,
+      eagerMode: true,
     })
     expect(warnings).toEqual([])
     expect(options).toEqual({
@@ -63,6 +72,9 @@ describe("options defaults", () => {
       projects: ["app", "other"],
       projectExclusions: ["secret"],
       incrementalHandoffs: false,
+      runOnSubagents: true,
+      runOnChild: false,
+      eagerMode: true,
     })
   })
 
