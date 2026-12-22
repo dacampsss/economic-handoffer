@@ -29,6 +29,20 @@ documented in this file. The format is based on
 
 ## [Unreleased]
 
+## [0.2.0-alpha1] - 2026-12-21
+
+### Added
+
+- `runOnSubagents` and `runOnChild` options for controlling pipelines in child
+  sessions. Built-in `build`/`plan` child sessions follow `runOnChild`;
+  other parented sessions follow `runOnSubagents`.
+- `eagerMode` option to deliver pipeline prompts and compaction with
+  `delivery: "steer"` instead of `"queue"`.
+
+### Changed
+
+- Published as the `0.2.0-alpha1` prerelease on the npm `alpha` dist-tag.
+
 ### Added
 
 - Funding configuration (`.github/FUNDING.yml`): GitHub Sponsors (`dacampsss`),

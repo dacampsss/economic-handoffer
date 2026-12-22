@@ -14,7 +14,7 @@ Economic Handoffer is a simple plugin that, using OpenCode events, automates a t
 ## Install and configure
 
 The plugin is published on npm as `opencode-economic-handoffer` (current
-release: `0.1.0`, available under the `latest`
+release candidate: `0.2.0-alpha1`, available under the `alpha`
 dist-tag). Register it in the global OpenCode config
 (`~/.config/opencode/opencode.json` on Windows:
 `%USERPROFILE%\.config\opencode\opencode.json`) using the object plugin form
