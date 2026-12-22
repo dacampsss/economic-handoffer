@@ -33,13 +33,13 @@ class FakeAdapter implements HandoffRuntimeAdapter {
   clearTimeout(handle: unknown): void {
     this.timers.delete(handle as number)
   }
-  prompt(input: { sessionID: string; text: string; delivery: "queue"; metadata: Record<string, unknown> }): Promise<PromptResult> {
+  prompt(input: { sessionID: string; text: string; delivery: "queue" | "steer"; metadata: Record<string, unknown> }): Promise<PromptResult> {
     this.calls.push({ type: "prompt", ...input, at: this.nowMs })
     const failure = this.failPrompt.shift()
     if (failure) return Promise.reject(failure)
     return Promise.resolve({ id: `msg_${++this.promptSeq}` })
   }
-  compact(input: { sessionID: string; delivery: "queue" }): Promise<CompactResult> {
+  compact(input: { sessionID: string; delivery: "queue" | "steer" }): Promise<CompactResult> {
     this.calls.push({ type: "compact", ...input, at: this.nowMs })
     const failure = this.failCompact.shift()
     if (failure) return Promise.reject(failure)
@@ -99,6 +99,19 @@ function makePipeline(adapter: FakeAdapter, options: Partial<EconomicHandoffOpti
 const HANDOFF_PATH = "C:\\Users\\example\\.opencode\\handoff\\handoff-demo-ses_abc123.md"
 
 describe("limit2 pipeline order (incremental)", () => {
+  test("eager mode steers the write, compaction, and read steps", async () => {
+    const adapter = new FakeAdapter()
+    const pipeline = makePipeline(adapter, { eagerMode: true })
+    pipeline.handleUsage(200_000)
+    expect(adapter.prompts("write")[0]?.delivery).toBe("steer")
+    adapter.files.set(HANDOFF_PATH, adapter.nowMs)
+    pipeline.handleIdle()
+    await flush()
+    expect(adapter.compacts()[0]?.delivery).toBe("steer")
+    pipeline.handleCompactionEnded()
+    expect(adapter.prompts("read")[0]?.delivery).toBe("steer")
+  })
+
   test("write -> compaction -> read, one step at a time, using the same path", async () => {
     const adapter = new FakeAdapter()
     const pipeline = makePipeline(adapter)

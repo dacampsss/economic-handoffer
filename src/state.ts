@@ -50,10 +50,10 @@ export interface HandoffRuntimeAdapter {
   prompt(input: {
     sessionID: string
     text: string
-    delivery: "queue"
+    delivery: "queue" | "steer"
     metadata: Record<string, unknown>
   }): Promise<PromptResult>
-  compact(input: { sessionID: string; delivery: "queue" }): Promise<CompactResult>
+  compact(input: { sessionID: string; delivery: "queue" | "steer" }): Promise<CompactResult>
   /** Current context-window tokens of the session, or undefined if unavailable. */
   readContext(sessionID: string): Promise<number | undefined>
   handoffState(path: string): HandoffFileState
@@ -358,7 +358,10 @@ export class SessionPipeline {
     this.pendingInboxID = undefined
     let pending: Promise<CompactResult>
     try {
-      pending = this.adapter.compact({ sessionID: this.config.sessionID, delivery: "queue" })
+      pending = this.adapter.compact({
+        sessionID: this.config.sessionID,
+        delivery: this.config.options.eagerMode ? "steer" : "queue",
+      })
     } catch (error) {
       this.handleStepFailure("compact", error)
       return
@@ -385,7 +388,12 @@ export class SessionPipeline {
   private admit(kind: HandoffPromptMetadata["kind"], text: string, metadata: Record<string, unknown>): void {
     let pending: Promise<PromptResult>
     try {
-      pending = this.adapter.prompt({ sessionID: this.config.sessionID, text, delivery: "queue", metadata })
+      pending = this.adapter.prompt({
+        sessionID: this.config.sessionID,
+        text,
+        delivery: this.config.options.eagerMode ? "steer" : "queue",
+        metadata,
+      })
     } catch (error) {
       this.onAdmissionRejected(kind, error)
       return
