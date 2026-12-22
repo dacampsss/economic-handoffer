@@ -16,6 +16,17 @@ documented in this file. The format is based on
 - Git tag `v0.1.0-rc6` corresponds to the npm version `0.1.0-rc6`; `0.1.0-rc5`
   was not used.
 
+## [0.1.0] - 2026-12-21
+
+### Added
+
+- npm package metadata linking the package to its GitHub repository, README and
+  issue tracker.
+
+### Changed
+
+- Promoted the package from release candidate `0.1.0-rc6` to stable `0.1.0`.
+
 ## [Unreleased]
 
 ### Added
